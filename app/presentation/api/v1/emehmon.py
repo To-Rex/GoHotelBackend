@@ -81,6 +81,7 @@ class SettingsRequest(BaseModel):
     card_payment_type_id: Optional[int] = Field(default=None, ge=3, le=4)
     auto_checkout: Optional[bool] = None
     prompt_on_checkin: Optional[bool] = None
+    auto_register: Optional[bool] = None
 
 
 @router.get("/config")
@@ -97,6 +98,10 @@ async def emehmon_config(
         "environment": cfg["environment"],
         "auto_checkout": cfg["auto_checkout"],
         "prompt_on_checkin": cfg["prompt_on_checkin"],
+        "auto_register": cfg["auto_register"],
+        # Bron oynasidagi shakl uchun standart qiymatlar
+        "default_visit_type_id": cfg["default_visit_type_id"],
+        "default_guest_type_id": cfg["default_guest_type_id"],
         "can_configure": can_manage_settings(current_user),
         "can_operate": _can_operate(current_user),
     }
@@ -221,6 +226,20 @@ class LookupRequest(BaseModel):
     passport_number: str = Field(..., min_length=1, max_length=50)
     birth_date: str = Field(..., min_length=8, max_length=10)
     citizen_id: int = Field(..., ge=1)
+    #: So'rovni forma o'zi yubordi (maydonlar to'liq kiritilganda) — ketma-ket
+    #: topilmagan qidiruvlardan keyin bunday so'rovlar to'xtatiladi
+    auto: bool = False
+    #: "Topilmadi" keshini chetlab o'tish (xodim qayta tekshirmoqda)
+    force: bool = False
+
+
+class DraftItem(BaseModel):
+    guest_id: UUID
+    form: dict[str, Any]
+
+
+class DraftsRequest(BaseModel):
+    items: list[DraftItem] = Field(default_factory=list, max_length=20)
 
 
 class RegisterRequest(BaseModel):
@@ -254,7 +273,60 @@ async def emehmon_lookup(
     rasmiy ma'lumot (mahalliy — IIV, chet ellik — Chegara xizmati)."""
     _ensure_operator(current_user)
     return await EmehmonService(session).lookup(
-        _hotel_id(current_user, hotel_id), data.passport_number, data.birth_date, data.citizen_id
+        _hotel_id(current_user, hotel_id), data.passport_number, data.birth_date, data.citizen_id,
+        auto=data.auto, force=data.force,
+    )
+
+
+@router.get("/profiles")
+async def emehmon_profiles(
+    guest_ids: str = Query(max_length=800),
+    hotel_id: UUID | None = Query(default=None),
+    session: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    """Bron oynasi uchun: mehmonlarning E-mehmon uchun ma'lum ma'lumoti
+    (mehmon kartasi + avvalgi ro'yxatlari) va nima yetishmayotgani.
+    `guest_ids` — vergul bilan ajratilgan."""
+    _ensure_operator(current_user)
+    ids = []
+    for raw in guest_ids.split(","):
+        try:
+            ids.append(UUID(raw.strip()))
+        except ValueError:
+            continue
+    return await EmehmonService(session).profiles(_hotel_id(current_user, hotel_id), ids)
+
+
+@router.put("/reservations/{reservation_id}/drafts")
+async def emehmon_save_drafts(
+    data: DraftsRequest,
+    reservation_id: UUID = Path(),
+    hotel_id: UUID | None = Query(default=None),
+    session: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    """Bron oynasida to'ldirilgan shakllarni qoralama qilib saqlaydi
+    (E-mehmon'ga hech narsa ketmaydi) — mehmon kirganda shu bilan yuboriladi."""
+    _ensure_operator(current_user)
+    return await EmehmonService(session).save_drafts(
+        _hotel_id(current_user, hotel_id), reservation_id,
+        [item.model_dump() for item in data.items], current_user["id"],
+    )
+
+
+@router.post("/gate/reservations/{reservation_id}/auto")
+async def emehmon_auto_register(
+    reservation_id: UUID = Path(),
+    hotel_id: UUID | None = Query(default=None),
+    session: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    """Kirgan mehmonlarni tayyor qoralama bilan ro'yxatga oladi. Qoralamasi
+    yo'q yoki shakli to'liq bo'lmagan mehmonlar `waiting` da qaytadi."""
+    _ensure_operator(current_user)
+    return await EmehmonService(session).auto_register(
+        _hotel_id(current_user, hotel_id), reservation_id, current_user["id"]
     )
 
 

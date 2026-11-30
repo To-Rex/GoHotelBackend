@@ -24,6 +24,7 @@ from __future__ import annotations
 import logging
 import time
 import uuid
+from collections import deque
 from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
@@ -36,6 +37,7 @@ from app.application.services.branch_settings import branch_settings, settings_o
 from app.application.services.companion_ops import companion_guest_id, is_present
 from app.application.services.emehmon_client import EmehmonClient
 from app.core.exceptions import (
+    AppException,
     ConflictException,
     NotFoundException,
     ValidationException,
@@ -56,8 +58,14 @@ ST_REGISTERED = "registered"
 ST_CHECKED_OUT = "checked_out"
 ST_FAILED = "failed"
 ST_SKIPPED = "skipped"
+#: Qoralama: shakl bron oynasida OLDINDAN tayyorlangan, E-mehmon'ga hali
+#: yuborilmagan. Mehmon kirganda shu shakl bilan (kirish vaqti va muddat
+#: bron bo'yicha qo'yilib) ro'yxatga olinadi.
+ST_DRAFT = "draft"
 #: Ro'yxatga olinmagan (ko'rinishdagi holat — bazada bunday qator yo'q)
 ST_NONE = "none"
+#: Ro'yxatga olinishi kerak bo'lgan holatlar
+ST_TODO = (ST_NONE, ST_DRAFT, ST_FAILED)
 
 STAYING = "CHECKED_IN"
 
@@ -72,6 +80,36 @@ AUTO_CHECKOUT_ATTEMPTS = 6
 #: Hamroh "ketdi" deb belgilangach shuncha kutiladi (xato bosilgan bo'lsa
 #: «Ketishni bekor qilish» ulgursin)
 LEAVE_GRACE = timedelta(minutes=3)
+#: Qoralama kirgandan keyin shu vaqt ichida o'zi yuborilishi kerak — bundan
+#: uzoq tursa navbatda xodim e'tiborini kutadi
+AUTO_REGISTER_GRACE = timedelta(minutes=3)
+#: Avtomatik yuborib bo'lmagan qoralama (shakl to'liq emas, kirish vaqti
+#: eskirgan) — fon vazifasi uni qayta-qayta tekshirmaydi
+DRAFT_INCOMPLETE = "DRAFT_INCOMPLETE"
+
+# --- «Bazadan tekshirish» (person-lookup) tejamkorligi ---------------------
+#
+# E-mehmon bu usulni qattiq cheklaydi: daqiqasiga 15, kuniga 300 so'rov va
+# ketma-ket "topilmadi" javoblaridan keyin vaqtincha yopadi. Shuning uchun:
+#   * natija xotirada saqlanadi — bir xil pasport qayta so'ralmaydi;
+#   * o'z chegaramiz E-mehmon chegarasidan PAST: unga yetib bormaymiz;
+#   * ketma-ket topilmagan AVTOMATIK qidiruvlardan keyin avtomatik rejim
+#     to'xtaydi (xodim tugmani o'zi bossa ishlayveradi).
+LOOKUP_FOUND_TTL = 12 * 3600
+LOOKUP_MISS_TTL = 15 * 60
+LOOKUP_PER_MINUTE = 12
+LOOKUP_PER_DAY = 270
+AUTO_MISS_LIMIT = 3
+AUTO_PAUSE = 15 * 60
+LOOKUP_CACHE_MAX = 2000
+_MISS_CODES = ("PERSON_NOT_FOUND_IN_MVD", "PERSON_NOT_FOUND_IN_SGB")
+_BLOCK_CODES = ("LOOKUP_TEMPORARILY_BLOCKED", "TOO_MANY_REQUESTS")
+
+_lookup_cache: dict[tuple, tuple[float, dict]] = {}
+_lookup_calls: dict[tuple, deque] = {}
+_lookup_misses: dict[tuple, int] = {}
+_lookup_auto_pause: dict[tuple, float] = {}
+_lookup_block: dict[tuple, float] = {}
 
 #: Shakldagi shaxsga tegishli maydonlar — mehmon keyingi safar kelganda
 #: shulardan to'ldiriladi (turishga tegishlilari — yo'q)
@@ -85,6 +123,27 @@ _dictionary_cache: dict[tuple, tuple[float, list]] = {}
 #: Hozir yuborilayotgan mehmonlar (bitta jarayon — Procfile): ikki xodim bir
 #: mehmonni bir vaqtda yubora olmaydi
 _busy: set[str] = set()
+
+
+def reset_runtime_state() -> None:
+    """Xotiradagi kesh va hisoblagichlarni tozalaydi (sinovlar uchun)."""
+    for store in (
+        _dictionary_cache, _busy, _lookup_cache, _lookup_calls, _lookup_misses,
+        _lookup_auto_pause, _lookup_block,
+    ):
+        store.clear()
+
+
+def _lookup_refusal(code: str, text: str, retry_after: float = 0) -> dict:
+    """So'rov E-mehmon'ga YUBORILMADI — limitni tejash uchun."""
+    return {
+        "found": False,
+        "refused": True,
+        "error_code": code,
+        "error": text,
+        "meta": {"retry_after": int(max(retry_after, 0))},
+        "status": 0,
+    }
 
 
 def _now() -> datetime:
@@ -215,7 +274,7 @@ class EmehmonService:
         allowed = (
             "enabled", "environment", "username", "default_visit_type_id",
             "default_guest_type_id", "card_payment_type_id", "auto_checkout",
-            "prompt_on_checkin",
+            "prompt_on_checkin", "auto_register",
         )
         raw = {**stored, **{k: data[k] for k in allowed if k in data}}
         # Maxfiy kalit bazada faqat SHIFRLANGAN holda turadi. Yangi qiymat
@@ -349,8 +408,17 @@ class EmehmonService:
         _dictionary_cache[key] = (time.monotonic() + 600, items)
         return items
 
-    async def lookup(self, hotel_id: UUID, passport, birth_date, citizen_id) -> dict:
-        """«Bazadan tekshirish»: mahalliy fuqaro — IIV, chet ellik — Chegara xizmati."""
+    async def lookup(
+        self, hotel_id: UUID, passport, birth_date, citizen_id, *, auto: bool = False,
+        force: bool = False,
+    ) -> dict:
+        """«Bazadan tekshirish»: mahalliy fuqaro — IIV, chet ellik — Chegara xizmati.
+
+        `auto` — so'rovni xodim emas, forma o'zi yubordi (pasport va tug'ilgan
+        sana to'liq kiritilganda): ketma-ket topilmagan qidiruvlardan keyin
+        bunday so'rovlar to'xtatiladi. `force` — "topilmadi" keshini chetlab
+        o'tish (xodim ma'lumotni tuzatmasdan qayta tekshirmoqchi).
+        """
         _cfg, client = await self._ready(hotel_id)
         body = {
             "passportNumber": ep.normalize_passport(passport),
@@ -362,16 +430,74 @@ class EmehmonService:
                 "Tekshirish uchun pasport raqami, tug'ilgan sana va fuqarolik kerak",
                 "EMEHMON_LOOKUP_INCOMPLETE",
             )
+        scope = (client.base_url, client.username)
+        key = (*scope, body["id_citizen"], body["passportNumber"], body["datebirth"])
+        now = time.time()
+        cached = _lookup_cache.get(key)
+        if cached and cached[0] > now and (cached[1]["found"] or not force):
+            return {**cached[1], "cached": True}
+        blocked = _lookup_block.get(scope, 0)
+        if blocked > now:
+            minutes = max(1, round((blocked - now) / 60))
+            return _lookup_refusal(
+                "LOOKUP_BLOCKED",
+                f"E-mehmon «Bazadan tekshirish»ni vaqtincha yopgan — taxminan {minutes} daqiqadan "
+                "keyin urinib ko'ring. Ma'lumotni qo'lda kiritib davom etish mumkin",
+                blocked - now,
+            )
+        paused = _lookup_auto_pause.get(scope, 0)
+        if auto and paused > now:
+            return _lookup_refusal(
+                "AUTO_LOOKUP_PAUSED",
+                "Ketma-ket topilmagan qidiruvlar sabab avtomatik tekshirish to'xtatildi — pasport "
+                "raqami va tug'ilgan sanani tekshirib, «Bazadan tekshirish»ni o'zingiz bosing",
+                paused - now,
+            )
+        calls = _lookup_calls.setdefault(scope, deque())
+        while calls and calls[0] <= now - 86400:
+            calls.popleft()
+        if sum(1 for moment in calls if moment > now - 60) >= LOOKUP_PER_MINUTE:
+            return _lookup_refusal(
+                "LOOKUP_BUDGET",
+                "Bir daqiqada juda ko'p qidiruv — bir daqiqadan keyin urinib ko'ring", 60,
+            )
+        if len(calls) >= LOOKUP_PER_DAY:
+            return _lookup_refusal(
+                "LOOKUP_BUDGET",
+                "Bugungi qidiruvlar soni E-mehmon chegarasiga yaqinlashdi — ma'lumotni qo'lda kiriting",
+                calls[0] + 86400 - now,
+            )
+        calls.append(now)
+        if len(_lookup_cache) > LOOKUP_CACHE_MAX:
+            for stale in [k for k, (expires, _r) in _lookup_cache.items() if expires <= now]:
+                _lookup_cache.pop(stale, None)
         try:
             reply = await client.request("POST", "/listok/person-lookup", body=body)
         except ep.EmehmonError as exc:
-            return {"found": False, **exc.as_dict()}
-        return {
+            result = {"found": False, **exc.as_dict()}
+            if exc.error_code in _MISS_CODES:
+                _lookup_cache[key] = (now + LOOKUP_MISS_TTL, result)
+                misses = _lookup_misses.get(scope, 0) + 1
+                _lookup_misses[scope] = misses
+                if misses >= AUTO_MISS_LIMIT:
+                    _lookup_auto_pause[scope] = now + AUTO_PAUSE
+            elif exc.error_code in _BLOCK_CODES:
+                try:
+                    retry = int(float(exc.meta.get("retry_after") or 0))
+                except (TypeError, ValueError):
+                    retry = 0
+                _lookup_block[scope] = now + min(max(retry, 60), 6 * 3600)
+            return result
+        result = {
             "found": True,
             "person": ep.person_from_lookup(reply.data),
             "source": reply.data.get("source"),
             "birth_place": reply.data.get("birthPlace"),
         }
+        _lookup_cache[key] = (now + LOOKUP_FOUND_TTL, result)
+        _lookup_misses[scope] = 0
+        _lookup_auto_pause.pop(scope, None)
+        return result
 
     # ------------------------------------------------------- bron varag'i --
 
@@ -474,7 +600,9 @@ class EmehmonService:
         return {g.id: g for g in rows}
 
     async def _previous_forms(self, hotel_id: UUID, guest_ids) -> dict[UUID, dict]:
-        """Mehmonning shu mehmonxonadagi avvalgi ro'yxatidan shaxsiy maydonlar."""
+        """Mehmonning shu mehmonxonadagi avvalgi ro'yxatlaridan (va bron
+        oynasida tayyorlangan qoralamalaridan) shaxsiy maydonlar. Keyingi yozuv
+        avvalgisini to'ldiradi — bo'sh qiymat hech narsani o'chirmaydi."""
         ids = [g for g in {*guest_ids} if g]
         if not ids:
             return {}
@@ -484,12 +612,42 @@ class EmehmonService:
                 .where(
                     EmehmonRegistration.hotel_id == hotel_id,
                     EmehmonRegistration.guest_id.in_(ids),
-                    EmehmonRegistration.status.in_((ST_REGISTERED, ST_CHECKED_OUT)),
+                    EmehmonRegistration.status.in_((ST_REGISTERED, ST_CHECKED_OUT, ST_DRAFT)),
                 )
-                .order_by(EmehmonRegistration.created_at)
+                .order_by(EmehmonRegistration.created_at, EmehmonRegistration.id)
             )
         ).all()
-        return {gid: form for gid, form in rows if isinstance(form, dict)}
+        merged: dict[UUID, dict] = {}
+        for gid, form in rows:
+            if not isinstance(form, dict):
+                continue
+            target = merged.setdefault(gid, {})
+            target.update({k: form[k] for k in PERSONAL_FIELDS if form.get(k)})
+        return merged
+
+    def _personal_prefill(self, cfg: dict, guest: Guest | None, previous: dict | None) -> dict:
+        """Shaklning shaxsga tegishli qismi: mehmon kartasi → avvalgi ro'yxat
+        → sozlamadagi standart tashrif maqsadi va mehmon turi."""
+        form = ep.clean_form({})
+        if guest is not None:
+            personal = ep.digits(guest.id_document_number, 20)
+            # Kartadagi "Shaxsiy raqam/JSHSHIR" 14 raqam bo'lsa — bu PINFL
+            is_pinfl = len(personal) == 14 and personal == str(guest.id_document_number or "").strip()
+            form.update({
+                "surname": ep.latin_name(guest.last_name),
+                "firstname": ep.latin_name(guest.first_name),
+                "passport_number": ep.normalize_passport(
+                    guest.passport_number or ("" if is_pinfl else guest.id_document_number)
+                ),
+                "birth_date": ep.iso_date(guest.birth_date),
+                "citizen_id": ep.citizen_id_for(guest.nationality, None),
+                "pinfl": personal if is_pinfl else "",
+            })
+        if previous:
+            form.update({k: previous[k] for k in PERSONAL_FIELDS if previous.get(k)})
+        form["visit_type_id"] = cfg["default_visit_type_id"]
+        form["guest_type_id"] = cfg["default_guest_type_id"]
+        return form
 
     def _prefill(
         self,
@@ -507,21 +665,7 @@ class EmehmonService:
         Tartib: shu turishdagi yuborilmagan urinish (xodim kiritgani
         yo'qolmasin) → mehmonning avvalgi ro'yxati → mehmon kartasi.
         """
-        form = ep.clean_form({})
-        if guest is not None:
-            form.update({
-                "surname": ep.latin_name(guest.last_name),
-                "firstname": ep.latin_name(guest.first_name),
-                "passport_number": ep.normalize_passport(
-                    guest.passport_number or guest.id_document_number
-                ),
-                "birth_date": ep.iso_date(guest.birth_date),
-                "citizen_id": ep.citizen_id_for(guest.nationality, None),
-            })
-        if previous:
-            form.update({k: previous[k] for k in PERSONAL_FIELDS if previous.get(k)})
-        form["visit_type_id"] = cfg["default_visit_type_id"]
-        form["guest_type_id"] = cfg["default_guest_type_id"]
+        form = self._personal_prefill(cfg, guest, previous)
         since = person.get("since")
         earliest, latest = ep.arrival_window(now)
         start = now
@@ -535,8 +679,16 @@ class EmehmonService:
         if person["role"] == "main":
             form["amount"] = int(round(float(reservation.total_amount or 0))) or None
             form["paid"] = reservation.payment_status == "PAID"
-        if row is not None and row.status in (ST_FAILED, ST_SENDING) and isinstance(row.form, dict):
+        if (
+            row is not None
+            and row.status in (ST_FAILED, ST_SENDING, ST_DRAFT)
+            and isinstance(row.form, dict)
+        ):
             kept = {k: v for k, v in row.form.items() if k in form and v not in (None, "", [])}
+            if row.status == ST_DRAFT:
+                # Qoralamada turish maydonlari yo'q — ular bron bo'yicha qo'yiladi
+                for key in ep.STAY_FIELDS:
+                    kept.pop(key, None)
             # Eskirgan kirish vaqti qayta taklif qilinmaydi
             if ep.arrival_problem(ep.parse_moment(kept.get("arrival")), now):
                 kept.pop("arrival", None)
@@ -609,7 +761,7 @@ class EmehmonService:
                 "form": None,
                 "checkout": defaults if state == ST_REGISTERED else None,
             }
-            if state in (ST_NONE, ST_FAILED, ST_SKIPPED) and person["present"]:
+            if state in (*ST_TODO, ST_SKIPPED) and person["present"]:
                 item["form"] = self._prefill(
                     cfg, reservation, room, person, guest, current,
                     previous.get(person["guest_id"]), now,
@@ -631,6 +783,177 @@ class EmehmonService:
             "window": {"min": ep.tashkent_iso(earliest), "max": ep.tashkent_iso(latest_allowed)},
             "persons": out,
         }
+
+    # --------------------------------------------------- ro'yxatga olish --
+
+    # ------------------------------------- bron oynasi: profil va qoralama --
+
+    @staticmethod
+    def _guest_name(guest: Guest | None, person: dict | None = None) -> str:
+        name = " ".join(filter(None, [guest.last_name, guest.first_name])) if guest else None
+        return name or (person or {}).get("name") or "—"
+
+    async def profiles(self, hotel_id: UUID, guest_ids: list[UUID]) -> dict:
+        """Mehmonlarning E-mehmon uchun ma'lum ma'lumoti (bron oynasi uchun):
+        mehmon kartasi va avvalgi ro'yxatlaridan yig'ilgan shakl + nima
+        yetishmayotgani. Tarmoqqa chiqmaydi."""
+        cfg = await self.config(hotel_id)
+        ids = list(dict.fromkeys(g for g in guest_ids if g))[:20]
+        guests = await self._guests(ids)
+        previous = await self._previous_forms(hotel_id, ids)
+        items = []
+        for gid in ids:
+            guest = guests.get(gid)
+            if guest is None:
+                continue
+            form = self._personal_prefill(cfg, guest, previous.get(gid))
+            items.append({
+                "guest_id": str(gid),
+                "name": self._guest_name(guest),
+                "form": form,
+                "citizen_code": ep.country_code(guest.nationality),
+                "problems": ep.person_problems(form),
+                # Shu filialda avval ro'yxatga olingan / tayyorlangan
+                "known": gid in previous,
+            })
+        return {"enabled": cfg["enabled"], "items": items}
+
+    async def save_drafts(
+        self, hotel_id: UUID, reservation_id: UUID, items: list[dict], user_id
+    ) -> dict:
+        """Bron oynasida to'ldirilgan shakllarni QORALAMA qilib saqlaydi.
+
+        E-mehmon'ga hech narsa ketmaydi: shakl mehmon kirganda ishlatiladi
+        (`auto_register`) yoki varaqda tayyor holda turadi. Ro'yxatga olingan,
+        chiqarilgan yoki natijasi noma'lum urinishga tegilmaydi.
+        """
+        cfg = await self.config(hotel_id)
+        if not cfg["enabled"]:
+            raise ValidationException(
+                "E-mehmon integratsiyasi bu filialda yoqilmagan", "EMEHMON_DISABLED"
+            )
+        reservation = await self._reservation(hotel_id, reservation_id)
+        if reservation.status not in ("PENDING", "CONFIRMED", STAYING):
+            return {"saved": 0, "ready": 0}
+        now = _now()
+        persons = {str(p["guest_id"]): p for p in self._persons(reservation, None)}
+        latest = await self._latest_rows([reservation.id])
+        guests = await self._guests(_uuid(item.get("guest_id")) for item in items)
+        actor_id, actor_name = await self._actor(user_id)
+        saved = ready = 0
+        for item in items:
+            gid = _uuid(item.get("guest_id"))
+            person = persons.get(str(gid)) if gid else None
+            if person is None:
+                continue
+            row = latest.get((reservation.id, gid))
+            state = person_state(row, person, now)
+            if state not in ST_TODO or (state == ST_FAILED and row.uncertain):
+                continue
+            guest = guests.get(gid)
+            clean = ep.strip_stay(ep.clean_form(item.get("form")))
+            if not clean["citizen_id"] and guest is not None:
+                clean["citizen_id"] = ep.citizen_id_for(guest.nationality, None)
+            if row is None or state == ST_NONE:
+                row = EmehmonRegistration(
+                    hotel_id=hotel_id,
+                    branch_id=reservation.branch_id,
+                    reservation_id=reservation.id,
+                    guest_id=gid,
+                    role=person["role"],
+                )
+                self.session.add(row)
+            row.status = ST_DRAFT
+            row.uncertain = False
+            row.environment = cfg["environment"]
+            row.form = {**clean, "_actor": {"id": actor_id, "name": actor_name}}
+            row.full_name = (
+                " ".join(filter(None, [clean["surname"], clean["firstname"]]))
+                or self._guest_name(guest, person)
+            )
+            row.passport_number = clean["passport_number"] or None
+            row.error_code = row.error = None
+            row.error_meta = None
+            row.note = None
+            # Qoralamani tayyorlagan xodim — fon vazifasi shu nom bilan yuboradi
+            row.registered_by = _uuid(user_id)
+            saved += 1
+            ready += 0 if ep.person_problems(clean) else 1
+        await self.session.flush()
+        return {"saved": saved, "ready": ready}
+
+    async def auto_register(self, hotel_id: UUID, reservation_id: UUID, user_id=None) -> dict:
+        """Kirgan mehmonlarni bron oynasida tayyorlangan qoralama bilan
+        ro'yxatga oladi.
+
+        Faqat QORALAMASI bor va shakli to'liq mehmon yuboriladi; qolganlari
+        (`waiting`) avvalgidek xodimni kutadi. To'liq bo'lmagan qoralama
+        belgilab qo'yiladi — fon vazifasi uni qayta-qayta tekshirmaydi.
+        """
+        cfg = await self.config(hotel_id)
+        out = {
+            "enabled": cfg["enabled"],
+            "auto": bool(cfg["enabled"] and cfg["auto_register"]),
+            "results": [],
+            "registered": 0,
+            "failed": 0,
+            # Ro'yxatga olingan (shu chaqiruvda yoki avvalroq) va hali kutayotganlar
+            "done": 0,
+            "waiting": 0,
+        }
+        if not cfg["enabled"]:
+            return out
+        reservation = await self._reservation(hotel_id, reservation_id)
+        if reservation.status != STAYING:
+            return out
+        now = _now()
+        arrival = (await self._arrivals(hotel_id, [reservation])).get(reservation.id)
+        persons = [p for p in self._persons(reservation, arrival) if p["present"]]
+        latest = await self._latest_rows([reservation.id])
+        guests = await self._guests(p["guest_id"] for p in persons)
+        room = await self.session.get(Room, reservation.room_id)
+        for person in persons:
+            gid = person["guest_id"]
+            row = latest.get((reservation.id, gid))
+            state = person_state(row, person, now)
+            if state == ST_REGISTERED:
+                out["done"] += 1
+                continue
+            if state not in ST_TODO:
+                continue
+            if state != ST_DRAFT or not out["auto"]:
+                out["waiting"] += 1
+                continue
+            guest = guests.get(gid)
+            entry = {"guest_id": str(gid), "name": self._guest_name(guest, person)}
+            form = self._prefill(cfg, reservation, room, person, guest, row, None, now)
+            problems = ep.form_problems(ep.clean_form(form), now)
+            if problems:
+                row.error_code = DRAFT_INCOMPLETE
+                row.error = " · ".join(problems)
+                await self.session.flush()
+                out["waiting"] += 1
+                out["results"].append({**entry, "status": ST_DRAFT, "error": row.error})
+                continue
+            try:
+                result = await self.register(
+                    hotel_id, reservation.id, gid, form, user_id or row.registered_by
+                )
+            except AppException as exc:
+                out["waiting"] += 1
+                out["results"].append({**entry, "status": ST_DRAFT, "error": exc.detail})
+                continue
+            if result["status"] == ST_REGISTERED:
+                out["registered"] += 1
+                out["done"] += 1
+            else:
+                out["failed"] += 1
+                out["waiting"] += 1
+            out["results"].append({
+                **entry, "status": result["status"], "error": result["error"],
+                "reg_num": result["reg_num"],
+            })
+        return out
 
     # --------------------------------------------------- ro'yxatga olish --
 
@@ -1069,7 +1392,7 @@ class EmehmonService:
                     continue
                 row = latest.get((reservation.id, person["guest_id"]))
                 state = person_state(row, person, now)
-                if state in (ST_NONE, ST_FAILED):
+                if state in ST_TODO:
                     people.append((reservation, person, row, state))
         guests = await self._guests(p["guest_id"] for _r, p, _row, _s in people)
         for reservation, person, row, state in people:
@@ -1088,6 +1411,15 @@ class EmehmonService:
                 "error": serialize(row, now)["error"] if row is not None and state == ST_FAILED else None,
                 "since": _iso(moment),
                 "overdue": bool(moment and moment < earliest),
+                # Tayyorlangan shakl bir daqiqa ichida O'ZI yuboriladi — xodim
+                # hech narsa qilmaydi (yuborilmasa navbatda qoladi)
+                "auto": bool(
+                    state == ST_DRAFT
+                    and cfg["auto_register"]
+                    and row is not None
+                    and row.error_code is None
+                    and moment >= now - AUTO_REGISTER_GRACE
+                ),
             })
 
         leaving: list[dict] = []
@@ -1108,7 +1440,7 @@ class EmehmonService:
             "enabled": True,
             "register": todo,
             "checkout": leaving,
-            "count": len(todo) + attention,
+            "count": sum(1 for item in todo if not item["auto"]) + attention,
         }
 
     def _still_inside(self, reservation: Reservation, guest_id: UUID | None) -> bool:
@@ -1134,6 +1466,9 @@ class EmehmonService:
         conditions = [EmehmonRegistration.hotel_id == hotel_id]
         if status:
             conditions.append(EmehmonRegistration.status == status)
+        else:
+            # Qoralama E-mehmon'ga yuborilmagan — jurnalda ko'rinmaydi
+            conditions.append(EmehmonRegistration.status != ST_DRAFT)
         text = (search or "").strip()
         if text:
             like = f"%{text}%"
@@ -1297,3 +1632,73 @@ async def run_checkout_sweep(limit: int = 20) -> int:
         except Exception:  # noqa: BLE001 — bitta ro'yxat xatosi qolganlarini to'xtatmasin
             logger.warning("E-mehmon avtomatik chiqarish bajarilmadi", exc_info=True)
     return done
+
+
+async def due_auto_registrations(session: AsyncSession, limit: int = 50) -> list[tuple]:
+    """Qoralamasi bor va mehmoni KIRGAN bronlar — fon vazifasi ularni
+    ro'yxatga oladi (mobil ilovadan yoki boshqa qurilmadan kiritilganda ham).
+    Avtomatik yuborib bo'lmagani belgilangan qoralamalar bu yerga tushmaydi."""
+    rows = (
+        await session.execute(
+            select(
+                EmehmonRegistration.reservation_id,
+                EmehmonRegistration.hotel_id,
+                EmehmonRegistration.branch_id,
+            )
+            .join(Reservation, Reservation.id == EmehmonRegistration.reservation_id)
+            .where(
+                EmehmonRegistration.status == ST_DRAFT,
+                EmehmonRegistration.error_code.is_(None),
+                Reservation.status == STAYING,
+            )
+            .distinct()
+            .limit(limit)
+        )
+    ).all()
+    return [tuple(row) for row in rows]
+
+
+async def run_register_sweep() -> int:
+    """Kirgan mehmonlarni tayyor qoralama bilan E-mehmon'da ro'yxatga oladi.
+
+    Veb-ilova buni kirish zahoti o'zi qiladi; bu vazifa — zaxira: kirish
+    boshqa joydan (mobil ilova) rasmiylashtirilgan yoki brauzer yopilib
+    qolgan bo'lsa. Har bron alohida sessiyada, o'z filiali doirasida.
+    """
+    from app.core.database import _get_session_factory
+    from app.infrastructure.tenant.branch_scope import set_branch_scope
+
+    factory = _get_session_factory()
+    async with factory() as session:
+        candidates = await due_auto_registrations(session)
+    done = 0
+    for reservation_id, hotel_id, branch_id in candidates:
+        try:
+            async with factory() as session:
+                set_branch_scope(session, hotel_id, branch_id)
+                service = EmehmonService(session)
+                cfg = await service.config(hotel_id, branch_id)
+                if not (
+                    cfg["enabled"] and cfg["auto_register"] and cfg["username"] and secret_of(cfg)
+                ):
+                    continue
+                result = await service.auto_register(hotel_id, reservation_id)
+                await session.commit()
+                done += result["registered"]
+        except Exception:  # noqa: BLE001 — bitta bron xatosi qolganlarini to'xtatmasin
+            logger.warning("E-mehmon avtomatik ro'yxatga olish bajarilmadi", exc_info=True)
+    return done
+
+
+async def run_sweeps() -> None:
+    """Fon tiki: avval kirganlarni ro'yxatga olish, keyin ketganlarni chiqarish.
+    Birining xatosi ikkinchisini to'xtatmaydi."""
+    for sweep in (run_register_sweep, run_checkout_sweep):
+        try:
+            await sweep()
+        except Exception as exc:  # noqa: BLE001
+            from app.core.db_errors import is_connection_lost
+
+            if is_connection_lost(exc):
+                raise
+            logger.exception("E-mehmon fon vazifasi (%s) muvaffaqiyatsiz", sweep.__name__)

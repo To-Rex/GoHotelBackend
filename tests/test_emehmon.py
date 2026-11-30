@@ -18,6 +18,12 @@ Nozik joylar:
    mehmon ikki marta yozilmaydi. Rad etilgan urinish ham saqlanadi.
 6. Mehmon bizda chiqarilgach E-mehmon'dan avtomatik chiqariladi; xonadagi
    mehmonga tegilmaydi, muvaffaqiyatsiz urinish keyinroq takrorlanadi.
+7. «Bazadan tekshirish» limitni tejaydi: natija keshlanadi, o'z chegaramiz
+   E-mehmon chegarasidan past, ketma-ket topilmagan AVTOMATIK qidiruvlardan
+   keyin avtomatik rejim to'xtaydi.
+8. Bron oynasida tayyorlangan shakl — QORALAMA: E-mehmon'ga ketmaydi, mehmon
+   kirganda (kirish vaqti va muddat bron bo'yicha qo'yilib) o'zi yuboriladi.
+   To'liq bo'lmagan qoralama yuborilmaydi va xodimni kutadi.
 """
 from __future__ import annotations
 
@@ -309,8 +315,7 @@ def run(body, settings: dict | None = ENABLED, fake: FakeEmehmon | None = None, 
             await conn.run_sync(lambda s: Base.metadata.create_all(s, tables=tables))
         maker = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
         emehmon_client.TRANSPORT = httpx.MockTransport(fake)
-        es._dictionary_cache.clear()
-        es._busy.clear()
+        es.reset_runtime_state()
         try:
             async with maker() as session:
                 ids = await seed(session, **seed_args)
@@ -868,7 +873,7 @@ def test_lookup_returns_official_data_or_reason():
         assert missing["found"] is False and missing["error_code"] == "PERSON_NOT_FOUND_IN_MVD"
         assert "IIV" in missing["error"]
         fake.fail_next = (429, "LOOKUP_TEMPORARILY_BLOCKED", {"retry_after": 3480})
-        blocked = await svc.lookup(HOTEL, "AB1234567", "1987-08-16", 173)
+        blocked = await svc.lookup(HOTEL, "AC1111111", "1987-08-16", 173)
         assert blocked["found"] is False and blocked["meta"]["retry_after"] == 3480
         calls = len(fake.calls)
         with pytest.raises(ValidationException):
@@ -1170,7 +1175,389 @@ def test_journal_filters_by_status_and_search():
     run(body)
 
 
-# --- 5. Ulanish joylari -------------------------------------------------------
+# --- 5. «Bazadan tekshirish» tejamkorligi --------------------------------------
+
+
+def lookups(fake) -> int:
+    return len([c for c in fake.calls if c["path"] == "/listok/person-lookup"])
+
+
+def test_lookup_results_are_cached_so_same_passport_is_asked_once():
+    async def body(session, ids, fake, maker):
+        svc = EmehmonService(session)
+        first = await svc.lookup(HOTEL, "AB1234567", "1987-08-16", 173, auto=True)
+        again = await svc.lookup(HOTEL, "ab 1234567", "1987-08-16", 173, auto=True)
+        assert first["found"] and again["found"] and again["cached"] is True
+        assert again["person"] == first["person"] and lookups(fake) == 1
+        # Topilmagan ham eslab qolinadi — qayta yozilganda E-mehmon bezovta qilinmaydi
+        miss = await svc.lookup(HOTEL, "ZZ0000001", "1990-02-02", 173, auto=True)
+        miss_again = await svc.lookup(HOTEL, "ZZ0000001", "1990-02-02", 173)
+        assert not miss["found"] and miss_again["cached"] is True and lookups(fake) == 2
+        # Xodim ataylab qayta tekshirsa — so'rov ketadi
+        forced = await svc.lookup(HOTEL, "ZZ0000001", "1990-02-02", 173, force=True)
+        assert not forced["found"] and "cached" not in forced and lookups(fake) == 3
+        # Boshqa tug'ilgan sana — boshqa kalit
+        await svc.lookup(HOTEL, "AB1234567", "1987-08-17", 173)
+        assert lookups(fake) == 4
+
+    run(body)
+
+
+def test_auto_lookup_pauses_after_consecutive_misses_but_manual_still_works():
+    async def body(session, ids, fake, maker):
+        svc = EmehmonService(session)
+        for index in range(es.AUTO_MISS_LIMIT):
+            result = await svc.lookup(HOTEL, f"ZZ000000{index}", "1990-02-02", 173, auto=True)
+            assert result["error_code"] == "PERSON_NOT_FOUND_IN_MVD"
+        sent = lookups(fake)
+        paused = await svc.lookup(HOTEL, "ZZ0000009", "1990-02-02", 173, auto=True)
+        assert paused["refused"] is True and paused["error_code"] == "AUTO_LOOKUP_PAUSED"
+        assert paused["meta"]["retry_after"] > 0 and lookups(fake) == sent      # so'rov KETMADI
+        # Xodim o'zi bossa ishlaydi; topilgach avtomatik rejim qaytadi
+        manual = await svc.lookup(HOTEL, "AB1234567", "1987-08-16", 173)
+        assert manual["found"] and lookups(fake) == sent + 1
+        resumed = await svc.lookup(HOTEL, "ZZ0000009", "1990-02-02", 173, auto=True)
+        assert resumed["error_code"] == "PERSON_NOT_FOUND_IN_MVD" and lookups(fake) == sent + 2
+
+    run(body)
+
+
+def test_lookup_respects_emehmon_block_and_own_budget(monkeypatch):
+    async def body(session, ids, fake, maker):
+        svc = EmehmonService(session)
+        # O'z chegaramiz E-mehmon chegarasidan (15/daqiqa) past
+        monkeypatch.setattr(es, "LOOKUP_PER_MINUTE", 3)
+        for index in range(3):
+            fake.people[(f"AA000000{index}", "1990-01-01")] = {"pinfl": "30101900000019", "sex": "M"}
+            assert (await svc.lookup(HOTEL, f"AA000000{index}", "1990-01-01", 173))["found"]
+        over = await svc.lookup(HOTEL, "AA0000007", "1990-01-01", 173)
+        assert over["refused"] and over["error_code"] == "LOOKUP_BUDGET" and lookups(fake) == 3
+        # Keshdagi natija chegaraga qaramaydi
+        assert (await svc.lookup(HOTEL, "AA0000001", "1990-01-01", 173))["cached"] is True
+
+        monkeypatch.setattr(es, "LOOKUP_PER_MINUTE", 100)
+        fake.fail_next = (429, "LOOKUP_TEMPORARILY_BLOCKED", {"retry_after": 3480})
+        blocked = await svc.lookup(HOTEL, "AA0000008", "1990-01-01", 173)
+        assert blocked["error_code"] == "LOOKUP_TEMPORARILY_BLOCKED" and lookups(fake) == 4
+        # E-mehmon yopgan vaqt ichida unga umuman murojaat qilinmaydi
+        after = await svc.lookup(HOTEL, "AA0000009", "1990-01-01", 173)
+        assert after["refused"] and after["error_code"] == "LOOKUP_BLOCKED"
+        assert 3000 < after["meta"]["retry_after"] <= 3480 and lookups(fake) == 4
+        # Ro'yxatga olish bloklanmaydi (faqat qidiruv)
+        done = await svc.register(HOTEL, ids["reservation"], ids["main"], local_form(), ids["user"])
+        assert done["status"] == "registered"
+
+    run(body)
+
+
+# --- 6. Bron oynasi: profil, qoralama va avtomatik yuborish --------------------
+
+
+def draft_local(**over) -> dict:
+    """Bron oynasidagi shakl — turish maydonlarisiz."""
+    form = local_form(pinfl="31234567890123", **over)
+    for key in ("arrival", "days", "room"):
+        form.pop(key, None)
+    return form
+
+
+def draft_foreign(**over) -> dict:
+    form = foreign_form(**over)
+    for key in ("arrival", "days"):
+        form.pop(key, None)
+    return form
+
+
+def test_person_problems_ignore_stay_fields_and_draft_keeps_only_person():
+    clean = ep.clean_form(draft_local())
+    assert ep.person_problems(clean) == []                       # kirish vaqtisiz ham "tayyor"
+    assert any("Kirish vaqti" in p for p in ep.form_problems(clean, utc_now()))
+    stripped = ep.strip_stay(ep.clean_form(local_form(amount=5000, paid=True)))
+    assert (stripped["arrival"], stripped["days"], stripped["room"]) == (None, None, "")
+    assert stripped["amount"] is None and stripped["paid"] is False
+    assert stripped["surname"] == "NASIROV" and stripped["passport_number"] == "AB1234567"
+    assert any("Jinsi" in p for p in ep.person_problems(ep.clean_form(draft_local(sex=""))))
+    assert ep.resolve(None)["auto_register"] is True
+    assert ep.resolve({"auto_register": False})["auto_register"] is False
+
+
+def test_profiles_come_from_guest_card_and_previous_registrations():
+    async def body(session, ids, fake, maker):
+        svc = EmehmonService(session)
+        main = await session.get(Guest, ids["main"])
+        main.id_document_number = "31234567890123"                # kartadagi JSHSHIR
+        await session.commit()
+        result = await svc.profiles(HOTEL, [ids["main"], ids["friend"], uuid.uuid4()])
+        assert result["enabled"] is True and len(result["items"]) == 2
+        local, foreign = result["items"]
+        assert local["form"]["surname"] == "NASIROV" and local["form"]["firstname"] == "AXROR"
+        assert local["form"]["passport_number"] == "AB1234567" and local["form"]["citizen_id"] == 173
+        assert local["form"]["pinfl"] == "31234567890123" and local["citizen_code"] == "UZB"
+        assert local["form"]["visit_type_id"] == 2 and local["form"]["guest_type_id"] == 1
+        assert local["known"] is False
+        assert any("Jinsi" in p for p in local["problems"]) and len(local["problems"]) == 2
+        assert foreign["citizen_code"] == "DEU" and foreign["form"]["citizen_id"] is None
+        assert fake.calls == []                                   # tarmoqqa chiqmaydi
+
+        # Ro'yxatga olingach profil to'liq — keyingi bronda qayta kiritilmaydi
+        await svc.register(HOTEL, ids["reservation"], ids["main"], local_form(), ids["user"])
+        again = (await svc.profiles(HOTEL, [ids["main"]]))["items"][0]
+        assert again["known"] is True and again["problems"] == []
+        assert again["form"]["sex"] == "M" and again["form"]["passport_date"] == "2018-07-18"
+        assert again["form"]["lastname"] == "IBRAGIMOVICH" and again["form"]["arrival"] is None
+
+    run(body)
+
+
+def test_id_number_is_passport_fallback_only_when_it_is_not_pinfl():
+    async def body(session, ids, fake, maker):
+        svc = EmehmonService(session)
+        main = await session.get(Guest, ids["main"])
+        main.passport_number = None
+        main.id_document_number = "31234567890123"
+        friend = await session.get(Guest, ids["friend"])
+        friend.passport_number = None
+        friend.id_document_number = "C01X00T47"
+        await session.commit()
+        local, foreign = (await svc.profiles(HOTEL, [ids["main"], ids["friend"]]))["items"]
+        assert local["form"]["passport_number"] == "" and local["form"]["pinfl"] == "31234567890123"
+        assert foreign["form"]["passport_number"] == "C01X00T47" and foreign["form"]["pinfl"] == ""
+
+    run(body)
+
+
+def test_drafts_are_saved_without_any_request_and_stay_out_of_journal():
+    async def body(session, ids, fake, maker):
+        svc = EmehmonService(session)
+        saved = await svc.save_drafts(HOTEL, ids["reservation"], [
+            {"guest_id": ids["main"], "form": {**draft_local(), "arrival": "2020-01-01T10:00", "days": 9}},
+            {"guest_id": ids["friend"], "form": draft_foreign(person_id="")},      # to'liq emas
+            {"guest_id": uuid.uuid4(), "form": draft_local()},                     # bronda yo'q
+        ], ids["user"])
+        assert saved == {"saved": 2, "ready": 1} and fake.calls == []
+        rows = await rows_of(session)
+        assert [r.status for r in rows] == ["draft", "draft"]
+        main = next(r for r in rows if r.guest_id == ids["main"])
+        # Turish maydonlari qoralamada saqlanmaydi; kim tayyorlagani yoziladi
+        assert main.form["arrival"] is None and main.form["days"] is None
+        assert main.form["pinfl"] == "31234567890123" and main.registered_by == ids["user"]
+        assert main.full_name == "NASIROV AXROR" and main.listok_id is None
+        assert (await svc.journal(HOTEL))["total"] == 0           # E-mehmon'ga yuborilmagan
+        # Qayta saqlash o'sha qatorni yangilaydi
+        await svc.save_drafts(HOTEL, ids["reservation"], [
+            {"guest_id": ids["friend"], "form": draft_foreign()}], ids["user"])
+        assert len(await rows_of(session)) == 2
+        # Qoralama keyingi bron uchun profil bo'lib xizmat qiladi
+        profile = (await svc.profiles(HOTEL, [ids["friend"]]))["items"][0]
+        assert profile["known"] and profile["form"]["passport_date"] == "2021-03-15"
+        assert profile["form"]["person_id"] == ""                 # Chegara xizmati id — har safar yangidan
+        with pytest.raises(NotFoundException):
+            await svc.save_drafts(HOTEL, uuid.uuid4(), [], ids["user"])
+
+    run(body, status="CONFIRMED")
+
+    async def disabled(session, ids, fake, maker):
+        with pytest.raises(ValidationException) as caught:
+            await EmehmonService(session).save_drafts(
+                HOTEL, ids["reservation"], [{"guest_id": ids["main"], "form": draft_local()}], ids["user"])
+        assert caught.value.error_code == "EMEHMON_DISABLED" and await rows_of(session) == []
+
+    run(disabled, settings=None, status="CONFIRMED")
+
+
+def test_draft_never_overwrites_registered_or_uncertain_attempt():
+    async def body(session, ids, fake, maker):
+        svc = EmehmonService(session)
+        done = await svc.register(HOTEL, ids["reservation"], ids["main"], local_form(), ids["user"])
+        fake.drop_response = True
+        lost = await svc.register(HOTEL, ids["reservation"], ids["friend"], foreign_form(), ids["user"])
+        assert done["status"] == "registered" and lost["uncertain"] is True
+        saved = await svc.save_drafts(HOTEL, ids["reservation"], [
+            {"guest_id": ids["main"], "form": draft_local(surname="Boshqa")},
+            {"guest_id": ids["friend"], "form": draft_foreign(surname="Boshqa")},
+        ], ids["user"])
+        assert saved["saved"] == 0
+        assert sorted(r.status for r in await rows_of(session)) == ["failed", "registered"]
+
+    run(body)
+
+
+def test_check_in_registers_prepared_guests_automatically():
+    async def body(session, ids, fake, maker):
+        svc = EmehmonService(session)
+        other = User(user_type="RECEPTION", username="bobur", password_hash="x",
+                     first_name="Bobur", last_name="Aliyev")
+        session.add(other)
+        await session.flush()
+        await svc.save_drafts(HOTEL, ids["reservation"], [
+            {"guest_id": ids["main"], "form": draft_local()},
+            {"guest_id": ids["friend"], "form": draft_foreign()},
+        ], ids["user"])
+        await session.commit()
+        # Kirish rasmiylashmagan — hech narsa yuborilmaydi
+        before = await svc.auto_register(HOTEL, ids["reservation"], other.id)
+        assert before["registered"] == 0 and before["results"] == [] and fake.calls == []
+
+        reservation = await session.get(Reservation, ids["reservation"])
+        reservation.status = "CHECKED_IN"
+        reservation.payment_status = "PAID"
+        await session.commit()
+        sheet = await svc.sheet(HOTEL, ids["reservation"])
+        assert [p["state"] for p in sheet["persons"][:2]] == ["draft", "draft"]
+        assert sheet["persons"][0]["form"]["arrival"] and sheet["persons"][0]["form"]["room"] == "101"
+
+        result = await svc.auto_register(HOTEL, ids["reservation"], other.id)
+        assert result["auto"] is True and result["registered"] == 2 and result["failed"] == 0
+        assert result["done"] == 2 and result["waiting"] == 0
+        assert [r["status"] for r in result["results"]] == ["registered", "registered"]
+        main_body, friend_body = fake.bodies("/listok")[-2:]
+        # Turish maydonlari bron bo'yicha qo'yilgan
+        arrived = ep.parse_moment(main_body["datevisiton"])
+        assert abs((utc_now() - arrived) - timedelta(hours=1)) < timedelta(minutes=1)
+        assert main_body["propiska"] == "101" and main_body["amount"] == 900000 and main_body["payed"] == 1
+        assert main_body["pinfl"] == "31234567890123" and main_body["crm_actor_name"] == "Bobur Aliyev"
+        start = (utc_now() - timedelta(hours=1)).astimezone(ep.TASHKENT).date()
+        assert main_body["wdays"] == ep.stay_days(start, hotel_today() + timedelta(days=3))
+        assert friend_body["id_person"] == "1234567890" and "amount" not in friend_body
+        rows = await rows_of(session)
+        assert [r.status for r in rows] == ["registered", "registered"] and len(rows) == 2
+        # Takror chaqiruv hech narsa yubormaydi
+        calls = len(fake.calls)
+        again = await svc.auto_register(HOTEL, ids["reservation"], other.id)
+        assert again["registered"] == 0 and again["done"] == 2 and len(fake.calls) == calls
+
+    run(body, status="CONFIRMED")
+
+
+def test_incomplete_or_missing_drafts_wait_for_staff():
+    async def body(session, ids, fake, maker):
+        svc = EmehmonService(session)
+        # Asosiy mehmon — to'liq emas (jinsi yo'q); hamrohga qoralama umuman yo'q
+        await svc.save_drafts(HOTEL, ids["reservation"], [
+            {"guest_id": ids["main"], "form": draft_local(sex="")}], ids["user"])
+        await session.commit()
+        result = await svc.auto_register(HOTEL, ids["reservation"], ids["user"])
+        assert result["registered"] == 0 and result["waiting"] == 2 and fake.calls == []
+        assert result["results"][0]["status"] == "draft" and "Jinsi" in result["results"][0]["error"]
+        (row,) = await rows_of(session)
+        assert row.status == "draft" and row.error_code == es.DRAFT_INCOMPLETE
+        # Navbatda ikkalasi ham xodimni kutadi; fon vazifasi qayta tekshirmaydi
+        pending = await svc.pending(HOTEL)
+        assert pending["count"] == 2 and [p["auto"] for p in pending["register"]] == [False, False]
+        assert await es.due_auto_registrations(session) == []
+        # Varaqda qoralamadagi ma'lumot saqlanib turadi — xodim faqat yetishmaganini to'ldiradi
+        person = (await svc.sheet(HOTEL, ids["reservation"]))["persons"][0]
+        assert person["state"] == "draft" and person["form"]["pinfl"] == "31234567890123"
+        done = await svc.register(HOTEL, ids["reservation"], ids["main"], {**person["form"], "sex": "M"}, ids["user"])
+        assert done["status"] == "registered" and done["id"] == str(row.id)      # o'sha qator
+
+    run(body)
+
+
+def test_auto_register_switch_off_keeps_draft_for_one_click():
+    async def body(session, ids, fake, maker):
+        svc = EmehmonService(session)
+        await svc.save_drafts(HOTEL, ids["reservation"], [
+            {"guest_id": ids["main"], "form": draft_local()}], ids["user"])
+        await session.commit()
+        result = await svc.auto_register(HOTEL, ids["reservation"], ids["user"])
+        assert result["auto"] is False and result["registered"] == 0 and result["waiting"] == 2
+        assert fake.calls == [] and await es.due_auto_registrations(session) != []
+        pending = await svc.pending(HOTEL)
+        assert pending["count"] == 2 and pending["register"][0]["state"] == "draft"
+
+    run(body, settings={**ENABLED, "auto_register": False})
+
+
+def test_rejected_auto_registration_lands_in_queue_with_reason():
+    async def body(session, ids, fake, maker):
+        svc = EmehmonService(session)
+        await svc.save_drafts(HOTEL, ids["reservation"], [
+            {"guest_id": ids["main"], "form": draft_local()}], ids["user"])
+        await session.commit()
+        fake.fail_next = (422, "ROOM_CAPACITY_EXCEEDED", {"reason": "room_full"})
+        result = await svc.auto_register(HOTEL, ids["reservation"], ids["user"])
+        assert result["failed"] == 1 and result["waiting"] == 2 and result["registered"] == 0
+        assert result["results"][0]["status"] == "failed" and "o'rinlar band" in result["results"][0]["error"]
+        pending = await svc.pending(HOTEL)
+        states = {p["guest_id"]: p["state"] for p in pending["register"]}
+        assert states[str(ids["main"])] == "failed" and pending["count"] == 2
+        # Rad etilgan urinish qayta-qayta avtomatik yuborilmaydi
+        assert await es.due_auto_registrations(session) == []
+
+    run(body)
+
+
+def test_pending_marks_fresh_complete_draft_as_automatic():
+    async def body(session, ids, fake, maker):
+        svc = EmehmonService(session)
+        await svc.save_drafts(HOTEL, ids["reservation"], [
+            {"guest_id": ids["main"], "form": draft_local()}], ids["user"])
+        await session.commit()
+        pending = await svc.pending(HOTEL)
+        by_guest = {p["guest_id"]: p for p in pending["register"]}
+        # Hozirgina kirgan, shakli tayyor — o'zi yuboriladi, sanoqqa kirmaydi
+        assert by_guest[str(ids["main"])]["auto"] is True and by_guest[str(ids["friend"])]["auto"] is False
+        assert pending["count"] == 1
+
+    run(body, arrived=timedelta(seconds=30))
+
+    async def stuck(session, ids, fake, maker):
+        svc = EmehmonService(session)
+        await svc.save_drafts(HOTEL, ids["reservation"], [
+            {"guest_id": ids["main"], "form": draft_local()}], ids["user"])
+        await session.commit()
+        pending = await svc.pending(HOTEL)
+        # Kutish vaqti o'tib ketgan — yuborilmay qolgan, xodimga ko'rinadi
+        assert pending["count"] == 2 and all(p["auto"] is False for p in pending["register"])
+
+    run(stuck, arrived=timedelta(minutes=20))
+
+
+def test_register_sweep_sends_prepared_guests_checked_in_elsewhere(monkeypatch):
+    async def body(session, ids, fake, maker):
+        from app.core import database
+
+        monkeypatch.setattr(database, "_get_session_factory", lambda: maker)
+        svc = EmehmonService(session)
+        await svc.save_drafts(HOTEL, ids["reservation"], [
+            {"guest_id": ids["main"], "form": draft_local()},
+            {"guest_id": ids["friend"], "form": draft_foreign(person_id="")},
+        ], ids["user"])
+        await session.commit()
+        assert await es.run_register_sweep() == 0 and fake.calls == []      # hali kirmagan
+        reservation = await session.get(Reservation, ids["reservation"])
+        reservation.status = "CHECKED_IN"                                   # masalan, mobil ilovadan
+        await session.commit()
+        assert await es.run_register_sweep() == 1
+        session.expire_all()
+        rows = {r.guest_id: r for r in await rows_of(session)}
+        assert rows[ids["main"]].status == "registered"
+        assert rows[ids["main"]].registered_by == ids["user"]               # qoralamani tayyorlagan xodim
+        assert fake.bodies("/listok")[-1]["crm_actor_name"] == "Aziz Karimov"
+        assert rows[ids["friend"]].status == "draft"
+        assert rows[ids["friend"]].error_code == es.DRAFT_INCOMPLETE
+        # Keyingi tiklar tarmoqqa ham, bazaga ham ortiqcha murojaat qilmaydi
+        calls = len(fake.calls)
+        assert await es.run_register_sweep() == 0 and len(fake.calls) == calls
+        assert await es.due_auto_registrations(session) == []
+
+        # Sozlamada avtomatik yuborish o'chirilgan bo'lsa — tegmaydi
+        await svc.save_settings(HOTEL, {"auto_register": False})
+        await svc.save_drafts(HOTEL, ids["reservation"], [
+            {"guest_id": ids["friend"], "form": draft_foreign()}], ids["user"])
+        await session.commit()
+        assert await es.run_register_sweep() == 0 and len(fake.calls) == calls
+        await svc.save_settings(HOTEL, {"auto_register": True})
+        await session.commit()
+        await es.run_sweeps()                                               # umumiy fon tiki
+        session.expire_all()
+        assert sorted(r.status for r in await rows_of(session)) == ["registered", "registered"]
+
+    run(body, status="CONFIRMED")
+
+
+# --- 7. Ulanish joylari -------------------------------------------------------
 
 
 def test_network_routes_do_not_hold_branch_write_lock():
@@ -1185,10 +1572,12 @@ def test_network_routes_do_not_hold_branch_write_lock():
     # Qulf oladigan (tarmoqqa CHIQMAYDIGAN) yozuvchi yo'llar — faqat shular
     assert {p for p in writers if not p.startswith("/gate/")} == {
         "/settings", "/reservations/{reservation_id}/skip",
+        "/reservations/{reservation_id}/drafts",
     }
     assert {p for p in writers if p.startswith("/gate/")} == {
         "/gate/test", "/gate/lookup", "/gate/reservations/{reservation_id}/register",
         "/gate/reservations/{reservation_id}/link",
+        "/gate/reservations/{reservation_id}/auto",
         "/gate/registrations/{registration_id}/checkout",
         "/gate/registrations/{registration_id}/refresh",
     }

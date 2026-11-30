@@ -140,6 +140,8 @@ def resolve(raw: dict | None) -> dict:
         "auto_checkout": raw.get("auto_checkout", True) is not False,
         # Kirish rasmiylashtirilgach ro'yxatga olish oynasi o'zi ochiladi
         "prompt_on_checkin": raw.get("prompt_on_checkin", True) is not False,
+        # Bron oynasida tayyorlangan shakl mehmon kirganda O'ZI yuboriladi
+        "auto_register": raw.get("auto_register", True) is not False,
         "enabled_at": raw.get("enabled_at") or None,
     }
 
@@ -381,11 +383,23 @@ def clean_form(form: dict | None) -> dict:
     }
 
 
-def form_problems(form: dict, now: datetime) -> list[str]:
-    """Yuborishdan OLDINGI tekshiruv (`form` — `clean_form` natijasi).
+#: Turishga tegishli maydonlar — bron oynasida oldindan tayyorlangan shaklda
+#: (qoralamada) bo'lmaydi: ular mehmon KIRGAN paytda bron bo'yicha qo'yiladi
+STAY_FIELDS = ("arrival", "days", "room", "amount", "paid")
 
-    E-mehmon baribir o'zi tekshiradi; bu yerda ochiq-oydin xatolar tarmoqqa
-    chiqmasdan, tushunarli matn bilan qaytariladi.
+
+def strip_stay(form: dict) -> dict:
+    """`clean_form` natijasidan turish maydonlarini olib tashlaydi (qoralama)."""
+    blank = clean_form({})
+    return {**form, **{key: blank[key] for key in STAY_FIELDS}}
+
+
+def person_problems(form: dict) -> list[str]:
+    """Shaxsga tegishli yetishmovchiliklar (`form` — `clean_form` natijasi).
+
+    Kirish vaqti va muddat bu yerda tekshirilmaydi — ular bronga tegishli va
+    mehmon kirganda qo'yiladi. Bron oynasida "shakl tayyormi" shu bilan
+    aniqlanadi.
     """
     problems: list[str] = []
     if not form["surname"]:
@@ -408,17 +422,27 @@ def form_problems(form: dict, now: datetime) -> list[str]:
         problems.append("Tashrif maqsadi tanlanmagan")
     if not form["guest_type_id"]:
         problems.append("Mehmon turi tanlanmagan")
-    if not form["days"]:
-        problems.append("Turish muddati (sutka) kiritilmagan")
-    arrival_issue = arrival_problem(parse_moment(form["arrival"]), now)
-    if arrival_issue:
-        problems.append(arrival_issue)
     if form["citizen_id"] and not is_local(form["citizen_id"]) and not form["person_id"]:
         problems.append(
             "Chet el fuqarosi uchun «Bazadan tekshirish» kerak (Chegara xizmati identifikatori)"
         )
     if form["pinfl"] and len(form["pinfl"]) != 14:
         problems.append("PINFL 14 ta raqamdan iborat bo'lishi kerak")
+    return problems
+
+
+def form_problems(form: dict, now: datetime) -> list[str]:
+    """Yuborishdan OLDINGI tekshiruv (`form` — `clean_form` natijasi).
+
+    E-mehmon baribir o'zi tekshiradi; bu yerda ochiq-oydin xatolar tarmoqqa
+    chiqmasdan, tushunarli matn bilan qaytariladi.
+    """
+    problems = person_problems(form)
+    if not form["days"]:
+        problems.append("Turish muddati (sutka) kiritilmagan")
+    arrival_issue = arrival_problem(parse_moment(form["arrival"]), now)
+    if arrival_issue:
+        problems.append(arrival_issue)
     return problems
 
 

@@ -130,18 +130,19 @@ async def _ai_plans_loop() -> None:
 
 
 async def _emehmon_loop() -> None:
-    """E-mehmon: mehmon bizda chiqarilgach uning davlat ro'yxati ham yopiladi.
+    """E-mehmon: kirgan mehmon tayyorlangan shakl bilan ro'yxatga olinadi,
+    bizda chiqarilgach esa uning davlat ro'yxati ham yopiladi.
 
     Avtomatlashtirish sozlamasidan mustaqil va faqat E-mehmon yoqilgan
     filiallarga tegadi — integratsiya ishlatilmasa bu bitta bo'sh so'rov.
     """
-    from app.application.services.emehmon_service import run_checkout_sweep
+    from app.application.services.emehmon_service import run_sweeps
 
     logger.info("E-mehmon chiqarish vazifasi ishga tushdi (interval=%ss)", EMEHMON_INTERVAL_SECONDS)
     while True:
         try:
             await asyncio.sleep(EMEHMON_INTERVAL_SECONDS)
-            await run_checkout_sweep()
+            await run_sweeps()
         except asyncio.CancelledError:
             logger.info("E-mehmon chiqarish vazifasi to'xtatilmoqda")
             break

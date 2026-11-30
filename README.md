@@ -706,6 +706,23 @@ hech qayerga so'rov ketmaydi.
   (`person-lookup`) rasmiy ma'lumotni olib keladi: mahalliy fuqaro — IIV (PINFL),
   chet ellik — Chegara xizmati (`id_person`, viza). Kirish vaqti Toshkent vaqtida
   va faqat oxirgi 12 soat. Ro'yxatga olish DOIM xodim tasdig'i bilan.
+- YANGI BANDLOV OYNASI bilan birlashtirilgan (mehmon ikki marta kiritilmaydi):
+  oynada «E-mehmon» kaliti (integratsiya yoqilgan filialda, standart yoqiq).
+  Pasport raqami va tug'ilgan sana TO'LIQ kiritilganda rasmiy bazadan o'zi
+  tekshiriladi va qolgan maydonlar to'ladi. Shakl bron bilan birga QORALAMA
+  bo'lib saqlanadi (`PUT /emehmon/reservations/{id}/drafts`, holat `draft`,
+  E-mehmon'ga ketmaydi) va mehmon kirishi rasmiylashganda — kirish vaqti, muddat
+  va xona bron bo'yicha qo'yilib — o'zi yuboriladi
+  (`POST /emehmon/gate/reservations/{id}/auto`; brauzersiz kirilganda fon
+  vazifasi `run_register_sweep`). To'liq bo'lmagan qoralama yuborilmaydi: bron
+  va kirish buzilmaydi, mehmon navbatda xodimni kutadi. Sozlama:
+  «Kirish bilan avtomatik yuborish» (`auto_register`).
+- «Bazadan tekshirish» LIMITNI TEJAYDI (E-mehmon: 15/daqiqa, 300/kun, ketma-ket
+  "topilmadi"dan keyin blok): natija keshlanadi (topilgani 12 soat, topilmagani
+  15 daqiqa), o'z chegaramiz pastroq (12/daqiqa, 270/kun), ketma-ket 3 ta
+  topilmagan AVTOMATIK qidiruvdan keyin avtomatik rejim 15 daqiqaga to'xtaydi
+  (xodim tugmani o'zi bossa ishlaydi), E-mehmon bloklagan vaqtda unga umuman
+  murojaat qilinmaydi.
 - Har urinish `emehmon_registrations` ga yoziladi (rad etilgani ham — xato kodi
   bilan). So'rovdan OLDIN `Idempotency-Key` saqlanadi: javob yo'qolsa, o'sha shakl
   o'sha kalit bilan qayta ketadi — mehmon ikki marta yozilmaydi.

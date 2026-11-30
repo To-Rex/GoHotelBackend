@@ -2639,7 +2639,10 @@ not take the branch write lock.
 | GET | `/emehmon/rooms` | Rooms registered in the E-mehmon cabinet |
 | GET | `/emehmon/pending` | Queue: in-house guests not registered yet + registrations still open after the guest left |
 | GET | `/emehmon/reservations/{id}` | Registration sheet of a reservation: every guest, state, prefilled form, check-out defaults |
-| POST | `/emehmon/gate/lookup` | Official data by passport + birth date + citizenship (locals — Interior Ministry, foreigners — Border Service) |
+| POST | `/emehmon/gate/lookup` | Official data by passport + birth date + citizenship (locals — Interior Ministry, foreigners — Border Service). Results are cached; `auto: true` marks a form-triggered lookup (paused after consecutive misses), `force: true` bypasses the "not found" cache. A refused call returns `refused: true` without contacting E-mehmon |
+| GET | `/emehmon/profiles?guest_ids=a,b` | Booking dialog: what is already known for each guest (guest card + earlier registrations) and what is missing. No external call |
+| PUT | `/emehmon/reservations/{id}/drafts` | Save forms prepared in the booking dialog as drafts (`items: [{guest_id, form}]`); nothing is sent to E-mehmon |
+| POST | `/emehmon/gate/reservations/{id}/auto` | After check-in: register every in-house guest that has a complete draft; returns `registered`, `failed`, `done`, `waiting`, `results` |
 | POST | `/emehmon/gate/reservations/{id}/register` | Register a guest (`POST /listok`). Always 200 once sent: result is in `status` (`registered` / `failed` + `error_code`, `error`) |
 | POST | `/emehmon/gate/reservations/{id}/link` | Attach a registration that already exists in E-mehmon (passport must match) |
 | POST/DELETE | `/emehmon/reservations/{id}/skip` | Mark / unmark a guest as "not needed" (nothing is sent) |
