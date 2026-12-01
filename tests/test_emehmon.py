@@ -105,6 +105,14 @@ class FakeEmehmon:
         self.drop_response = False
         #: Keyingi so'rovga shu xato qaytadi: (status, error_code, meta)
         self.fail_next: tuple[int, str, dict] | None = None
+        self.visit_types = [
+            {"id": 1, "name": "Xizmat safari"}, {"id": 2, "name": "Turizm"},
+            {"id": 3, "name": "Mehmon"}, {"id": 4, "name": "Boshqa"},
+        ]
+        self.guest_types = [
+            {"id": 1, "name": "Turist"}, {"id": 2, "name": "Mehmonxona xodimi"},
+            {"id": 5, "name": "Boshqa"},
+        ]
         self.people = {
             ("AB1234567", "1987-08-16"): {
                 "pinfl": "31234567890123", "surname": "NASIROV", "firstname": "AXROR",
@@ -190,6 +198,10 @@ class FakeEmehmon:
                 {"id": 173, "name": "O'zbekiston", "code": "UZB"},
                 {"id": 76, "name": "Germaniya", "code": "DEU"},
             ]})
+        if method == "GET" and path == "/dictionaries/visit-types":
+            return self.ok({"name": "visit-types", "locale": "uz", "count": 4, "items": self.visit_types})
+        if method == "GET" and path == "/dictionaries/guest-types":
+            return self.ok({"name": "guest-types", "locale": "uz", "count": 3, "items": self.guest_types})
         if method == "GET" and path == "/hotel/rooms":
             return self.ok({"count": 1, "items": [
                 {"id": 1011, "room_number": "101", "room_type_id": 1, "room_type_name": "Standart"},
@@ -1593,6 +1605,260 @@ def test_request_journal_masks_secret_and_pinfl():
     assert SECRET not in masked and "31234567890123" not in masked
     # Tashxis uchun kerakli maydonlar qoladi
     assert USERNAME in masked and "AB1234567" in masked
+
+
+# --- 12. Bardoshli o'qish, jins va standart tashrif maqsadi / mehmon turi ------
+
+
+def test_lookup_answer_is_read_tolerantly():
+    """Javob hujjatdagidan boshqacha yozilgan bo'lsa ham shakl to'ladi."""
+    # Boshqacha nomlar, ichki obyekt, kirill, `kun.oy.yil`, jins raqam bilan
+    wrapped = ep.person_from_lookup({"person": {
+        "sur_name": "Валиева", "first_name": "Нигора", "middleName": "Анваровна",
+        "birthDate": "16.08.1987", "gender": 2, "PINFL": "41608870000011",
+        "date_issue": "18/07/2018", "issued_by": "Yunusobod IIB",
+    }})
+    assert wrapped == {
+        "surname": "VALIEVA", "firstname": "NIGORA", "lastname": "ANVAROVNA",
+        "birth_date": "1987-08-16", "sex": "W", "passport_date": "2018-07-18",
+        "passport_issued_by": "Yunusobod IIB", "pinfl": "41608870000011",
+    }
+    # F.I.O. bitta satrda, jins kelmagan — PINFL'dan aniqlanadi
+    joined = ep.person_from_lookup({
+        "fio": "VALIYEV ALISHER ANVAR O'G'LI", "pinfl": "51608050000011",
+        "datebirth": "2005-08-16T00:00:00",
+    })
+    assert joined["surname"] == "VALIYEV" and joined["firstname"] == "ALISHER"
+    assert joined["lastname"] == "ANVAR O'G'LI" and joined["sex"] == "M"
+    assert joined["birth_date"] == "2005-08-16"
+    # Ro'yxat ichida, jins — obyekt
+    assert ep.person_from_lookup([{"sex": {"id": 1, "name": "Erkak"}}]) == {"sex": "M"}
+    # PINFL bo'lmagan raqam shaklga tushmaydi; tushunarsiz jins taxmin qilinmaydi
+    assert ep.person_from_lookup({"pin": "1234", "sex": "?", "datePassport": "32.13.2018"}) == {}
+    assert ep.lookup_extras({"data": {"birthPlace": "TOSHKENT SHAHRI", "source": "mvd"}}) == {
+        "source": "mvd", "birth_place": "TOSHKENT SHAHRI",
+    }
+    # Jurnal uchun — faqat maydon nomlari, qiymatsiz
+    assert ep.lookup_shape({"Sur_Name": "X", "person": {"PINFL": "1"}}) == ["pinfl", "surname"]
+
+
+def test_sex_words_dates_and_pinfl_rules():
+    for value in ("M", "m", "male", "1", 1, "Erkak", "М", "муж."):
+        assert ep.normalize_sex(value) == "M", value
+    for value in ("W", "F", "female", "2", 2, "Ayol", "Ж", "жен"):
+        assert ep.normalize_sex(value) == "W", value
+    for value in (None, "", "x", "0", 3, True, False):
+        assert ep.normalize_sex(value) is None, value
+    assert ep.loose_date("1987-08-16") == ep.loose_date("16.08.1987") == "1987-08-16"
+    assert ep.loose_date("16-08-1987") == ep.loose_date("19870816") == "1987-08-16"
+    assert ep.loose_date("31.02.2020") is None and ep.loose_date("") is None
+    # PINFL: 1-raqam — asr va jins, keyingi oltitasi — tug'ilgan sana (KKOOYY)
+    assert ep.sex_from_pinfl("31608870000011") == "M" and ep.sex_from_pinfl("41608870000011") == "W"
+    assert ep.sex_from_pinfl("51608050000011", "2005-08-16") == "M"
+    assert ep.sex_from_pinfl("61608050000011", date(2005, 8, 16)) == "W"
+    # Tug'ilgan sanaga mos kelmasa — boshqa odamning raqami: jins olinmaydi
+    assert ep.sex_from_pinfl("41608870000011", "1988-08-16") is None
+    assert ep.sex_from_pinfl("31608870000011", "2087-08-16") is None
+    assert ep.sex_from_pinfl("71608870000011") is None and ep.sex_from_pinfl("3160887") is None
+
+
+def test_default_item_is_found_by_name_in_any_language():
+    visit = FakeEmehmon().visit_types
+    assert ep.default_item_id("visit-types", visit) == 3
+    # Aniq nom ustun: «Mehmonxona xodimi» emas, «Mehmon»
+    assert ep.default_item_id(
+        "visit-types", [{"id": 7, "name": "Mehmonxona xodimi"}, {"id": 9, "name": " MEHMON "}]
+    ) == 9
+    assert ep.default_item_id("visit-types", [{"id": 1, "name": "Туризм"}, {"id": 4, "name": "В гости"}]) == 4
+    assert ep.default_item_id("visit-types", [{"id": 1, "name": "Tourism"}, {"id": 6, "name": "Guest"}]) == 6
+    assert ep.default_item_id("guest-types", FakeEmehmon().guest_types) == 5
+    assert ep.default_item_id("guest-types", [{"id": 1, "name": "Турист"}, {"id": 8, "name": "Другие"}]) == 8
+    assert ep.default_item_id("guest-types", [{"id": 1, "name": "Tourist"}, {"id": 2, "name": "Other"}]) == 2
+    # Mos nom yo'q — taxmin qilinmaydi; boshqa ma'lumotnomalarda standart yo'q
+    assert ep.default_item_id("guest-types", [{"id": 1, "name": "Turist"}]) is None
+    assert ep.default_item_id("visit-types", None) is None
+    assert ep.default_item_id("countries", visit) is None
+
+
+NO_DEFAULTS = {k: v for k, v in ENABLED.items() if not k.startswith("default_")}
+
+
+def test_default_types_come_from_dictionary_when_not_configured():
+    async def body(session, ids, fake, maker):
+        svc = EmehmonService(session)
+        # Sozlamada tanlanmagan — «Mehmon» va «Boshqa» nom bo'yicha topiladi
+        local = (await svc.profiles(HOTEL, [ids["main"]]))["items"][0]
+        assert local["form"]["visit_type_id"] == 3 and local["form"]["guest_type_id"] == 5
+        assert not any("Tashrif" in p or "Mehmon turi" in p for p in local["problems"])
+        assert sorted(fake.paths()) == ["/dictionaries/guest-types", "/dictionaries/visit-types"]
+        # Mehmon haqida hech narsa yuborilmagan, ro'yxat esa keshda
+        sheet = await svc.sheet(HOTEL, ids["reservation"])
+        assert sheet["persons"][0]["form"]["visit_type_id"] == 3
+        assert sheet["persons"][0]["form"]["guest_type_id"] == 5
+        assert await svc.dictionary_default(HOTEL, "visit-types") == 3
+        assert await svc.dictionary_default(HOTEL, "guest-types") == 5
+        assert await svc.dictionary_default(HOTEL, "countries") is None
+        assert len(fake.calls) == 2
+
+    run(body, settings=NO_DEFAULTS)
+
+
+def test_configured_default_types_win_and_need_no_request():
+    async def body(session, ids, fake, maker):
+        svc = EmehmonService(session)
+        local = (await svc.profiles(HOTEL, [ids["main"]]))["items"][0]
+        assert local["form"]["visit_type_id"] == 2 and local["form"]["guest_type_id"] == 1
+        assert await svc.dictionary_default(HOTEL, "visit-types") == 2
+        assert await svc.dictionary_default(HOTEL, "guest-types") == 1
+        assert fake.calls == []
+
+    run(body)
+
+
+def test_default_types_survive_emehmon_outage_and_unknown_names():
+    async def outage(session, ids, fake, maker):
+        svc = EmehmonService(session)
+        fake.fail_next = (503, "SERVICE_UNAVAILABLE", {})
+        cfg = await svc.with_type_defaults(HOTEL, await svc.config(HOTEL))
+        # Tashrif maqsadi olinmadi (maydon bo'sh qoladi), mehmon turi — olindi
+        assert cfg["default_visit_type_id"] is None and cfg["default_guest_type_id"] == 5
+        calls = len(fake.calls)
+        # Uzilishdan keyin har so'rovda qayta urinilmaydi
+        assert (await svc.with_type_defaults(HOTEL, await svc.config(HOTEL)))["default_visit_type_id"] is None
+        assert len(fake.calls) == calls
+        es._default_type_cache.clear()
+        assert await svc.dictionary_default(HOTEL, "visit-types") == 3
+
+    run(outage, settings=NO_DEFAULTS)
+
+    async def unknown(session, ids, fake, maker):
+        svc = EmehmonService(session)
+        assert await svc.dictionary_default(HOTEL, "visit-types") is None
+        local = (await svc.profiles(HOTEL, [ids["main"]]))["items"][0]
+        assert local["form"]["visit_type_id"] is None and local["form"]["guest_type_id"] == 5
+        assert any("Tashrif maqsadi" in p for p in local["problems"])
+
+    odd = FakeEmehmon()
+    odd.visit_types = [{"id": 1, "name": "Xizmat safari"}, {"id": 2, "name": "Turizm"}]
+    run(unknown, settings=NO_DEFAULTS, fake=odd)
+
+    async def disabled(session, ids, fake, maker):
+        svc = EmehmonService(session)
+        cfg = await svc.config(HOTEL)
+        assert await svc.with_type_defaults(HOTEL, cfg) is cfg and fake.calls == []
+
+    run(disabled, settings={**NO_DEFAULTS, "enabled": False})
+
+
+def test_auto_registration_uses_default_types_for_draft_without_them():
+    """Qoralamada tashrif maqsadi va mehmon turi bo'lmasa ham (ro'yxat bron
+    oynasida yuklanmagan) — mehmon kirganda standart qiymat bilan yuboriladi."""
+    async def body(session, ids, fake, maker):
+        svc = EmehmonService(session)
+        form = local_form()
+        for key in ("visit_type_id", "guest_type_id", *ep.STAY_FIELDS):
+            form.pop(key, None)
+        await svc.save_drafts(HOTEL, ids["reservation"], [{"guest_id": ids["main"], "form": form}], ids["user"])
+        await session.commit()
+        result = await svc.auto_register(HOTEL, ids["reservation"], ids["user"])
+        assert result["registered"] == 1, result
+        sent = fake.bodies("/listok")[0]
+        assert sent["id_visittype"] == 3 and sent["id_guest"] == 5
+
+    run(body, settings=NO_DEFAULTS)
+
+
+def test_profile_takes_sex_from_card_pinfl():
+    async def body(session, ids, fake, maker):
+        svc = EmehmonService(session)
+        main = await session.get(Guest, ids["main"])
+        main.id_document_number = "31608870000011"                # 16.08.1987, erkak
+        gone = await session.get(Guest, ids["gone"])
+        gone.id_document_number = "41608870000011"                # sanasi kartadagiga mos emas
+        await session.commit()
+        local, other = (await svc.profiles(HOTEL, [ids["main"], ids["gone"]]))["items"]
+        assert local["form"]["sex"] == "M" and local["form"]["pinfl"] == "31608870000011"
+        assert not any("Jinsi" in p for p in local["problems"])
+        assert other["form"]["sex"] is None and any("Jinsi" in p for p in other["problems"])
+
+    run(body)
+
+
+def test_lookup_fills_sex_and_names_from_differently_shaped_answer(caplog):
+    async def body(session, ids, fake, maker):
+        svc = EmehmonService(session)
+        fake.people[("AD7777777", "1987-08-16")] = {"result": {
+            "familiya": "KARIMOVA", "ism": "DILNOZA", "birth_date": "16.08.1987",
+            "jinsi": "Ayol", "pinfl": "41608870000011", "passport_date": "2021-02-03",
+            "birth_place": "SAMARQAND", "source": "mvd",
+        }}
+        found = await svc.lookup(HOTEL, "AD7777777", "1987-08-16", 173)
+        assert found["found"] is True and found["birth_place"] == "SAMARQAND" and found["source"] == "mvd"
+        assert found["person"] == {
+            "surname": "KARIMOVA", "firstname": "DILNOZA", "birth_date": "1987-08-16", "sex": "W",
+            "passport_date": "2021-02-03", "pinfl": "41608870000011",
+        }
+        # Tushunib bo'lmagan javob: topildi, lekin kutilgan maydonlar yo'q —
+        # jurnalga faqat maydon nomlari tushadi
+        fake.people[("AD8888888", "1987-08-16")] = {"mystery": "MAXFIY-QIYMAT"}
+        odd = await svc.lookup(HOTEL, "AD8888888", "1987-08-16", 173)
+        assert odd["found"] is True and odd["person"] == {}
+
+    with caplog.at_level("WARNING"):
+        run(body)
+    text = caplog.text
+    assert "kutilmagan javob tarkibi" in text and "mystery" in text and "MAXFIY-QIYMAT" not in text
+
+
+def test_guest_saved_without_surname_gets_it_from_the_form():
+    """Familiyasiz saqlangan mehmon: shakldagi familiya kartasiga yoziladi;
+    bor familiya ustiga yozilmaydi."""
+    assert ep.display_name("NASIROV") == "Nasirov" and ep.display_name("O'TKIR") == "O'tkir"
+    assert ep.display_name(" ANNE-MARIE  DE LA CRUZ ") == "Anne-Marie De La Cruz"
+    assert ep.display_name(None) == ""
+
+    async def drafts(session, ids, fake, maker):
+        svc = EmehmonService(session)
+        main = await session.get(Guest, ids["main"])
+        main.last_name = ""
+        await session.commit()
+        blank = (await svc.profiles(HOTEL, [ids["main"]]))["items"][0]
+        assert blank["name"] == "Ахрор" and blank["form"]["surname"] == ""
+        assert any("Familiya" in p for p in blank["problems"])
+        form = {k: v for k, v in local_form().items() if k not in ep.STAY_FIELDS}
+        friend_form = {k: v for k, v in foreign_form(surname="BOSHQACHA").items() if k not in ep.STAY_FIELDS}
+        await svc.save_drafts(HOTEL, ids["reservation"], [
+            {"guest_id": ids["main"], "form": form},
+            {"guest_id": ids["friend"], "form": friend_form},
+        ], ids["user"])
+        await session.commit()
+        assert (await session.get(Guest, ids["main"])).last_name == "Nasirov"
+        # Hamrohning familiyasi bor edi — shakldagisi bilan almashtirilmaydi
+        assert (await session.get(Guest, ids["friend"])).last_name == "Mustermann"
+        assert fake.calls == []
+
+    run(drafts)
+
+    async def registered(session, ids, fake, maker):
+        svc = EmehmonService(session)
+        main = await session.get(Guest, ids["main"])
+        main.last_name = "  "
+        await session.commit()
+        result = await svc.register(HOTEL, ids["reservation"], ids["main"], local_form(), ids["user"])
+        await session.commit()
+        assert result["status"] == "registered" and result["full_name"] == "NASIROV AXROR"
+        assert (await session.get(Guest, ids["main"])).last_name == "Nasirov"
+        # Rad etilgan urinish kartaga tegmaydi
+        friend = await session.get(Guest, ids["friend"])
+        friend.last_name = ""
+        await session.commit()
+        fake.fail_next = (422, "VALIDATION_ERROR", {})
+        failed = await svc.register(HOTEL, ids["reservation"], ids["friend"], foreign_form(), ids["user"])
+        await session.commit()
+        assert failed["status"] == "failed"
+        assert (await session.get(Guest, ids["friend"])).last_name == ""
+
+    run(registered)
 
 
 if __name__ == "__main__":

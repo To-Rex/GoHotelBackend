@@ -159,10 +159,12 @@ async def emehmon_dictionary(
     current_user: dict = Depends(get_current_user),
 ):
     _ensure_reader(current_user)
-    items = await EmehmonService(session).dictionary(
-        _hotel_id(current_user, hotel_id), name, lang, region_id, refresh
-    )
-    return {"name": name, "items": items}
+    service = EmehmonService(session)
+    h_id = _hotel_id(current_user, hotel_id)
+    items = await service.dictionary(h_id, name, lang, region_id, refresh)
+    # Tashrif maqsadi / mehmon turi: shakl ochilganda o'zi tanlanadigan yozuv
+    # (sozlamadagi standart, bo'lmasa nom bo'yicha «Mehmon» / «Boshqa»)
+    return {"name": name, "items": items, "default_id": await service.dictionary_default(h_id, name)}
 
 
 @router.get("/rooms")

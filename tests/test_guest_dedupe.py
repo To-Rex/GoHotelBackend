@@ -100,6 +100,42 @@ def test_existing_guest_is_returned_and_serializable():
     run(body)
 
 
+def test_guest_can_be_saved_without_surname():
+    """Bron oynasida faqat «Ism» majburiy — familiyasiz mehmon ham saqlanadi."""
+    from app.application.dto.guest import GuestCreateRequest, GuestResponse, GuestUpdateRequest
+
+    assert GuestCreateRequest(first_name="Ali").last_name == ""
+    assert GuestCreateRequest(first_name="Ali", last_name=None).last_name == ""
+    assert GuestCreateRequest(first_name="Ali", last_name="   ").last_name == ""
+    assert GuestCreateRequest(first_name="Ali", last_name=" Valiyev ").last_name == "Valiyev"
+    # Ism baribir majburiy
+    try:
+        GuestCreateRequest(first_name="", last_name="Valiyev")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("ismsiz mehmon qabul qilinmasligi kerak")
+    # Tahrirlashda familiyani bo'shatish mumkin; yuborilmasa — tegilmaydi
+    assert GuestUpdateRequest(last_name="").model_dump(exclude_none=True) == {"last_name": ""}
+    assert GuestUpdateRequest(phone=None).model_dump(exclude_none=True) == {}
+
+    async def body(session):
+        service = GuestService(session)
+        data = GuestCreateRequest(first_name="Ali", passport_number="AB7654321").model_dump()
+        guest, existing = await service.create_or_match(HOTEL, data)
+        assert existing is False and guest.first_name == "Ali" and guest.last_name == ""
+        assert GuestResponse.model_validate(guest).last_name == ""
+        # Keyin familiya qo'shiladi va yana bo'shatilishi mumkin
+        named = await service.update_guest(guest.id, HOTEL, {"last_name": "Valiyev"})
+        assert named.last_name == "Valiyev"
+        cleared = await service.update_guest(
+            guest.id, HOTEL, GuestUpdateRequest(last_name="").model_dump(exclude_none=True)
+        )
+        assert cleared.last_name == "" and cleared.first_name == "Ali"
+
+    run(body)
+
+
 def test_phone_match_and_lookup_order():
     async def body(session):
         service = GuestService(session)

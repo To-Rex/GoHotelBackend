@@ -2635,7 +2635,7 @@ not take the branch write lock.
 | GET | `/emehmon/config` | Short config for the UI (enabled, environment, who can configure / operate) |
 | GET/PUT | `/emehmon/settings` | Branch settings (environment, login, defaults, switches). `secret` is write-only: stored encrypted, never returned (`secret_set`, `secret_hint` only) |
 | POST | `/emehmon/gate/test` | Connection test with the saved credentials: hotel card, deposit, license, can register |
-| GET | `/emehmon/dictionaries/{name}` | E-mehmon dictionary (`countries`, `visit-types`, `guest-types`, `passport-types`, `visa-types`...), cached; `?lang=uz|ru|en` |
+| GET | `/emehmon/dictionaries/{name}` | E-mehmon dictionary (`countries`, `visit-types`, `guest-types`, `passport-types`, `visa-types`...), cached; `?lang=uz|ru|en`. Response: `{name, items, default_id}` — `default_id` (only `visit-types` / `guest-types`) is the entry preselected in forms: the configured default, otherwise found by name («Mehmon» / «Boshqa», any language); `null` if neither |
 | GET | `/emehmon/rooms` | Rooms registered in the E-mehmon cabinet |
 | GET | `/emehmon/pending` | Queue: in-house guests not registered yet + registrations still open after the guest left |
 | GET | `/emehmon/reservations/{id}` | Registration sheet of a reservation: every guest, state, prefilled form, check-out defaults |

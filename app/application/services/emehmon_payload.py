@@ -225,6 +225,16 @@ def latin_name(value) -> str:
     return _SPACES.sub(" ", text).strip()[:50]
 
 
+_NAME_START = re.compile(r"(^|[\s-])(\w)")
+
+
+def display_name(value) -> str:
+    """`NASIROV` → `Nasirov`, `O'TKIR` → `O'tkir`, `ANNE-MARIE` → `Anne-Marie`.
+    Rasmiy (katta harfli) yozilish mehmon kartasiga shu ko'rinishda yoziladi."""
+    text = _SPACES.sub(" ", str(value or "")).strip().lower()
+    return _NAME_START.sub(lambda m: m.group(1) + m.group(2).upper(), text)[:100]
+
+
 def digits(value, limit: int = 20) -> str:
     return _DIGITS.sub("", str(value or ""))[:limit]
 
@@ -242,6 +252,129 @@ def iso_date(value) -> str | None:
         return date.fromisoformat(text).isoformat()
     except ValueError:
         return None
+
+
+_LOOSE_DATE = re.compile(r"^(\d{1,2})[./-](\d{1,2})[./-](\d{4})")
+_COMPACT_DATE = re.compile(r"^(\d{4})(\d{2})(\d{2})$")
+
+
+def loose_date(value) -> str | None:
+    """Tashqi tizim javobidagi sana → `YYYY-MM-DD`.
+
+    Hujjatda ISO ko'rinishi berilgan, lekin amalda `16.08.1987`, `16/08/1987`,
+    `19870816` yoki vaqt bilan (`1987-08-16T00:00:00`) kelishi ham mumkin —
+    hammasi qabul qilinadi; tushunarsiz qiymat `None`.
+    """
+    exact = iso_date(value)
+    if exact:
+        return exact
+    text = str(value or "").strip()
+    match = _LOOSE_DATE.match(text)
+    if match:
+        day, month, year = (int(part) for part in match.groups())
+    else:
+        match = _COMPACT_DATE.match(text)
+        if not match:
+            return None
+        year, month, day = (int(part) for part in match.groups())
+    try:
+        return date(year, month, day).isoformat()
+    except ValueError:
+        return None
+
+
+_SEX_WORDS = {
+    "M": ("M", "MALE", "MAN", "ERKAK", "E", "1", "М", "МУЖ", "МУЖСКОЙ", "МУЖЧИНА", "ЭРКАК", "Э"),
+    "W": ("W", "F", "FEMALE", "WOMAN", "AYOL", "A", "2", "Ж", "ЖЕН", "ЖЕНСКИЙ", "ЖЕНЩИНА", "АЁЛ", "АЕЛ"),
+}
+
+
+def normalize_sex(value) -> str | None:
+    """Jins → E-mehmon belgisi: `M` (erkak) yoki `W` (ayol).
+
+    Tashqi bazalar uni turlicha beradi: `M`/`F`, `1`/`2`, `male`/`female`,
+    «М»/«Ж», «erkak»/«ayol». Tushunarsiz qiymat `None` — taxmin qilinmaydi.
+    """
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, dict):
+        # {"id": 1, "name": "Erkak"} ko'rinishi
+        for key in ("code", "id", "value", "name"):
+            found = normalize_sex(value.get(key))
+            if found:
+                return found
+        return None
+    if isinstance(value, float) and value == int(value):
+        value = int(value)
+    text = str(value).translate(_APOSTROPHES).strip().upper().rstrip(".")
+    for sex, words in _SEX_WORDS.items():
+        if text in words:
+            return sex
+    return None
+
+
+def sex_from_pinfl(pinfl, birth_date=None) -> str | None:
+    """PINFL (JSHSHIR) dan jins.
+
+    Birinchi raqam asr va jinsni bildiradi: 1/3/5 — erkak, 2/4/6 — ayol
+    (1-2: 1800-yillar, 3-4: 1900-yillar, 5-6: 2000-yillar); keyingi olti
+    raqam — tug'ilgan sana (KKOOYY). Tug'ilgan sana ma'lum bo'lsa va PINFL
+    unga mos kelmasa — bu boshqa odamning (yoki xato terilgan) raqami,
+    jins undan OLINMAYDI.
+    """
+    number = digits(pinfl, 20)
+    if len(number) != 14 or number[0] not in "123456":
+        return None
+    born = iso_date(birth_date)
+    if born:
+        century = {"1": "18", "2": "18", "3": "19", "4": "19", "5": "20", "6": "20"}[number[0]]
+        if f"{century}{number[5:7]}-{number[3:5]}-{number[1:3]}" != born:
+            return None
+    return "M" if number[0] in "135" else "W"
+
+
+#: Ma'lumotnomadan standart qiymat nom bo'yicha topiladi (sozlamada
+#: tanlanmagan bo'lsa): tashrif maqsadi — «Mehmon», mehmon turi — «Boshqa».
+#: Ro'yxat tili turlicha bo'lishi mumkin (uz / ru / en).
+_DEFAULT_NAMES = {
+    "visit-types": (
+        ("mehmon", "mehmon sifatida", "mehmonga", "меҳмон", "гость", "гости", "в гости",
+         "гостевой", "гостевая", "guest", "visit", "visiting"),
+        ("mehmon", "меҳмон", "гост", "guest"),
+    ),
+    "guest-types": (
+        ("boshqa", "boshqalar", "бошқа", "бошқалар", "другое", "другой", "другие", "прочее",
+         "прочие", "иное", "other", "others"),
+        ("boshqa", "бошқа", "друг", "проч", "other"),
+    ),
+}
+
+
+def default_item_id(name: str, items) -> int | None:
+    """Ma'lumotnomadagi standart yozuvning id'si (nom bo'yicha) yoki `None`.
+
+    Avval aniq mos nom, keyin shu so'z bilan boshlanadigan nom qidiriladi —
+    «Mehmon» bor joyda «Mehmonxona xodimi» tanlanib qolmasin.
+    """
+    rule = _DEFAULT_NAMES.get(name)
+    if not rule or not isinstance(items, list):
+        return None
+    exact, stems = rule
+    named = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        item_id = _int(item.get("id"))
+        label = _SPACES.sub(" ", str(item.get("name") or "").translate(_APOSTROPHES)).strip().lower()
+        if item_id and label:
+            named.append((item_id, label))
+    for item_id, label in named:
+        if label in exact:
+            return item_id
+    for item_id, label in named:
+        if any(label.startswith(stem) for stem in stems):
+            return item_id
+    return None
 
 
 def country_code(nationality: str | None) -> str | None:
@@ -684,6 +817,75 @@ def parse_envelope(status: int, payload) -> dict:
     )
 
 
+#: `person-lookup` javobidagi maydon nomlari. Birinchisi — hujjatdagi nom;
+#: qolganlari — amalda uchrashi mumkin bo'lgan boshqa yozilishlar (nomlar
+#: katta-kichik harf va `_` / `-` farqisiz solishtiriladi).
+_LOOKUP_KEYS = {
+    "surname": ("surname", "surnamelatin", "surnamelat", "surnameen", "surnameeng", "familyname",
+                "familiya", "family"),
+    "firstname": ("firstname", "firstnamelatin", "firstnamelat", "firstnameen", "firstnameeng",
+                  "givenname", "givennames", "ism"),
+    "lastname": ("lastname", "patronym", "patronymic", "middlename", "fathername", "otchestvo"),
+    "full_name": ("fullname", "fio", "fish"),
+    "birth_date": ("datebirth", "birthdate", "dateofbirth", "birthday", "dob"),
+    "sex": ("sex", "gender", "jinsi", "pol", "sexid", "genderid"),
+    "passport_date": ("datepassport", "passportdate", "dateissue", "issuedate", "dateofissue",
+                      "passportissuedate", "docgivedate", "givedate", "datebegin", "docdatebegin"),
+    "passport_issued_by": ("passportissuedby", "issuedby", "docgiveplace", "giveplace",
+                           "passportgivenby"),
+    "pinfl": ("pinfl", "pin", "pnfl", "jshshir", "personalnumber"),
+    "person_id": ("personid", "idperson"),
+    "visa_type_id": ("idvisatype", "visatypeid"),
+    "visa_number": ("visanumber",),
+    "visa_from": ("datevisaon", "visafrom", "visadateon"),
+    "visa_to": ("datevisaoff", "visato", "visadateoff"),
+    "visa_issued_by": ("visaissuedby",),
+    "kpp_number": ("kppnumber",),
+    "kpp_date": ("datekpp", "kppdate"),
+    "birth_country_id": ("idcountry", "birthcountryid"),
+    "from_country_id": ("idcountryfrom", "fromcountryid"),
+    "birth_place": ("birthplace",),
+    "source": ("source",),
+}
+#: Javob shu nomli ichki obyektga o'ralgan bo'lishi mumkin
+_LOOKUP_WRAPPERS = ("person", "data", "result", "item", "passport", "document", "visa")
+
+
+def _lookup_fields(data) -> dict:
+    """Javobni tekis lug'atga keltiradi: kalitlar kichik harfda, ajratgichsiz."""
+    if isinstance(data, list):
+        data = next((item for item in data if isinstance(item, dict)), None)
+    if not isinstance(data, dict):
+        return {}
+    flat: dict = {}
+
+    def absorb(source: dict) -> None:
+        for key, value in source.items():
+            name = re.sub(r"[^a-z0-9]", "", str(key).lower())
+            if name and name not in flat and not isinstance(value, (dict, list)):
+                flat[name] = value
+
+    absorb(data)
+    for key, value in data.items():
+        name = re.sub(r"[^a-z0-9]", "", str(key).lower())
+        if name in _LOOKUP_WRAPPERS:
+            inner = value[0] if isinstance(value, list) and value else value
+            if isinstance(inner, dict):
+                absorb(inner)
+        elif name in _LOOKUP_KEYS["sex"] and isinstance(value, dict):
+            flat.setdefault(name, value)
+    return flat
+
+
+def lookup_extras(data) -> dict:
+    """Shaklga kirmaydigan, lekin xodimga ko'rsatiladigan ma'lumot."""
+    flat = _lookup_fields(data)
+    return {
+        "source": _text(flat.get("source"), 30) or None,
+        "birth_place": _text(flat.get("birthplace"), 255) or None,
+    }
+
+
 def person_from_lookup(data: dict | None) -> dict:
     """`person-lookup` javobi → shakl maydonlari (faqat kelganlari).
 
@@ -691,31 +893,62 @@ def person_from_lookup(data: dict | None) -> dict:
     Chet ellik (Chegara xizmati): `person_id` va viza maydonlari — javobning
     aniq tarkibi hujjatda to'liq berilmagan, shuning uchun bor maydonlargina
     olinadi.
+
+    Javob BARDOSHLI o'qiladi: maydon nomi boshqacha yozilgan (`first_name`,
+    `birthDate`), ichki obyektga o'ralgan, sana `16.08.1987`, jins `1` /
+    `male` / «Ж» ko'rinishida kelgan bo'lsa ham shakl to'ladi. Jins umuman
+    kelmasa — PINFL'dan aniqlanadi.
     """
-    data = data if isinstance(data, dict) else {}
+    flat = _lookup_fields(data)
     out: dict = {}
+
+    def pick(field: str):
+        for name in _LOOKUP_KEYS[field]:
+            value = flat.get(name)
+            if value not in (None, "", []):
+                return value
+        return None
 
     def put(key: str, value) -> None:
         if value not in (None, "", []):
             out[key] = value
 
-    put("surname", latin_name(data.get("surname")))
-    put("firstname", latin_name(data.get("firstname")))
-    put("lastname", latin_name(data.get("lastname")))
-    put("birth_date", iso_date(data.get("datebirth")))
-    put("sex", data.get("sex") if data.get("sex") in SEXES else None)
-    put("passport_date", iso_date(data.get("datePassport")))
-    put("passport_issued_by", _text(data.get("passportIssuedBy"), 255))
-    put("pinfl", digits(data.get("pinfl"), 14))
-    person_id = data.get("person_id") if data.get("person_id") is not None else data.get("id_person")
-    put("person_id", _text(person_id, 255))
-    put("visa_type_id", _int(data.get("id_visatype")))
-    put("visa_number", _text(data.get("visaNumber"), 50))
-    put("visa_from", iso_date(data.get("dateVisaOn")))
-    put("visa_to", iso_date(data.get("dateVisaOff")))
-    put("visa_issued_by", _text(data.get("visaIssuedBy"), 255))
-    put("kpp_number", _text(data.get("kppNumber"), 50))
-    put("kpp_date", iso_date(data.get("dateKPP")))
-    put("birth_country_id", _int(data.get("id_country")))
-    put("from_country_id", _int(data.get("id_countryFrom")))
+    surname, firstname, patronymic = (
+        latin_name(pick("surname")), latin_name(pick("firstname")), latin_name(pick("lastname")),
+    )
+    if not surname or not firstname:
+        # F.I.O. bitta satrda: FAMILIYA ISM OTASINING ISMI
+        parts = latin_name(pick("full_name")).split()
+        if len(parts) >= 2:
+            surname = surname or parts[0]
+            firstname = firstname or parts[1]
+            patronymic = patronymic or " ".join(parts[2:])[:50]
+    put("surname", surname)
+    put("firstname", firstname)
+    put("lastname", patronymic)
+    birth = loose_date(pick("birth_date"))
+    put("birth_date", birth)
+    pinfl = digits(pick("pinfl"), 20)
+    if len(pinfl) != 14:
+        pinfl = ""  # PINFL emas (boshqa raqam) — shaklga xato qiymat tushmasin
+    put("sex", normalize_sex(pick("sex")) or sex_from_pinfl(pinfl, birth))
+    put("passport_date", loose_date(pick("passport_date")))
+    put("passport_issued_by", _text(pick("passport_issued_by"), 255))
+    put("pinfl", pinfl)
+    put("person_id", _text(pick("person_id"), 255))
+    put("visa_type_id", _int(pick("visa_type_id")))
+    put("visa_number", _text(pick("visa_number"), 50))
+    put("visa_from", loose_date(pick("visa_from")))
+    put("visa_to", loose_date(pick("visa_to")))
+    put("visa_issued_by", _text(pick("visa_issued_by"), 255))
+    put("kpp_number", _text(pick("kpp_number"), 50))
+    put("kpp_date", loose_date(pick("kpp_date")))
+    put("birth_country_id", _int(pick("birth_country_id")))
+    put("from_country_id", _int(pick("from_country_id")))
     return out
+
+
+def lookup_shape(data) -> list[str]:
+    """Javobdagi maydon NOMLARI (qiymatsiz) — kutilmagan tarkibni jurnalga
+    yozish uchun; shaxsiy ma'lumot jurnalga tushmaydi."""
+    return sorted(_lookup_fields(data))

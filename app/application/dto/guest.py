@@ -8,7 +8,9 @@ from app.shared.validators import validate_email, validate_phone
 
 class GuestCreateRequest(BaseModel):
     first_name: str = Field(..., min_length=1, max_length=100)
-    last_name: str = Field(..., min_length=1, max_length=100)
+    #: Familiya IXTIYORIY: bron oynasida faqat «Ism» majburiy — xodim mehmonni
+    #: bitta ism bilan ham kirita oladi (bazada bo'sh satr saqlanadi)
+    last_name: str = Field(default="", max_length=100)
     phone: str | None = None
     email: str | None = None
     passport_number: str | None = None
@@ -22,10 +24,16 @@ class GuestCreateRequest(BaseModel):
     _validate_phone = field_validator("phone")(validate_phone)
     _validate_email = field_validator("email")(validate_email)
 
+    @field_validator("last_name", mode="before")
+    @classmethod
+    def _trim_last_name(cls, value):
+        # `null` ham, faqat bo'shliq ham — "familiya yo'q"
+        return "" if value is None else str(value).strip()
+
 
 class GuestUpdateRequest(BaseModel):
     first_name: str | None = Field(None, min_length=1, max_length=100)
-    last_name: str | None = Field(None, min_length=1, max_length=100)
+    last_name: str | None = Field(None, max_length=100)
     phone: str | None = None
     email: str | None = None
     passport_number: str | None = None

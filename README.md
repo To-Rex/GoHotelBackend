@@ -723,6 +723,22 @@ hech qayerga so'rov ketmaydi.
   topilmagan AVTOMATIK qidiruvdan keyin avtomatik rejim 15 daqiqaga to'xtaydi
   (xodim tugmani o'zi bossa ishlaydi), E-mehmon bloklagan vaqtda unga umuman
   murojaat qilinmaydi.
+- `person-lookup` javobi BARDOSHLI o'qiladi (`emehmon_payload.person_from_lookup`):
+  maydon nomi boshqacha yozilgan (`first_name`, `birthDate`), ichki obyektga
+  o'ralgan, sana `16.08.1987`, jins `1` / `male` / «Ж» ko'rinishida kelsa ham shakl
+  to'ladi. Jins javobda bo'lmasa — PINFL'dan (1-raqam: 1/3/5 erkak, 2/4/6 ayol;
+  PINFL'dagi sana tug'ilgan sanaga mos kelishi shart). Kutilgan maydonlar
+  kelmasa jurnalga faqat maydon NOMLARI yoziladi (qiymatsiz).
+- STANDART tashrif maqsadi / mehmon turi: sozlamada tanlanmagan bo'lsa
+  ma'lumotnomadan nom bo'yicha olinadi — «Mehmon» va «Boshqa»
+  (`with_type_defaults`; `GET /emehmon/dictionaries/{name}` javobida `default_id`).
+  E-mehmon javob bermasa maydon bo'sh qoladi (5 daqiqadan keyin qayta so'raladi).
+- Mehmon FAMILIYASIZ ham saqlanadi (`POST /guests/`: `last_name` ixtiyoriy, bazada
+  bo'sh satr) — bron oynasida faqat «Ism» majburiy. E-mehmon uchun familiya
+  baribir kerak: rasmiy bazadan topilsa o'zi to'ladi, aks holda shakl
+  "to'liq emas" bo'lib navbatda kutadi. Familiyasiz saqlangan mehmonning
+  kartasiga familiya shakldan yoziladi (qoralama saqlanganda yoki ro'yxatga
+  olinganda); bor familiya ustiga yozilmaydi.
 - Har urinish `emehmon_registrations` ga yoziladi (rad etilgani ham — xato kodi
   bilan). So'rovdan OLDIN `Idempotency-Key` saqlanadi: javob yo'qolsa, o'sha shakl
   o'sha kalit bilan qayta ketadi — mehmon ikki marta yozilmaydi.

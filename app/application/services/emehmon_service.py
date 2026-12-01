@@ -120,6 +120,16 @@ PERSONAL_FIELDS = (
 )
 
 _dictionary_cache: dict[tuple, tuple[float, list]] = {}
+#: Nom bo'yicha topilgan standart tashrif maqsadi / mehmon turi:
+#: (manzil, login, ma'lumotnoma) → (muddat, id yoki None)
+_default_type_cache: dict[tuple, tuple[float, int | None]] = {}
+#: Ma'lumotnoma olinmasa (E-mehmon javob bermayapti) shuncha vaqt qayta so'ralmaydi
+DEFAULT_TYPE_RETRY = 300
+#: Sozlamada tanlanmagan standartlar: sozlama kaliti → ma'lumotnoma
+DEFAULT_TYPE_DICTIONARIES = {
+    "default_visit_type_id": "visit-types",
+    "default_guest_type_id": "guest-types",
+}
 #: Hozir yuborilayotgan mehmonlar (bitta jarayon — Procfile): ikki xodim bir
 #: mehmonni bir vaqtda yubora olmaydi
 _busy: set[str] = set()
@@ -129,7 +139,7 @@ def reset_runtime_state() -> None:
     """Xotiradagi kesh va hisoblagichlarni tozalaydi (sinovlar uchun)."""
     for store in (
         _dictionary_cache, _busy, _lookup_cache, _lookup_calls, _lookup_misses,
-        _lookup_auto_pause, _lookup_block,
+        _lookup_auto_pause, _lookup_block, _default_type_cache,
     ):
         store.clear()
 
@@ -391,6 +401,50 @@ class EmehmonService:
         _dictionary_cache[key] = (time.monotonic() + DICTIONARY_TTL, items)
         return items
 
+    async def _named_default(self, hotel_id: UUID, cfg: dict, name: str) -> int | None:
+        """Ma'lumotnomadagi standart yozuv (nom bo'yicha): tashrif maqsadi —
+        «Mehmon», mehmon turi — «Boshqa». Topilmasa yoki E-mehmon javob
+        bermasa — `None` (maydon bo'sh qoladi, xodim o'zi tanlaydi)."""
+        if not cfg["username"] or not cfg["secret_enc"]:
+            return None
+        key = (ep.BASE_URLS[cfg["environment"]], cfg["username"], name)
+        cached = _default_type_cache.get(key)
+        if cached and cached[0] > time.monotonic():
+            return cached[1]
+        found: int | None = None
+        ttl = DICTIONARY_TTL
+        try:
+            for lang in ep.LANGUAGES:
+                found = ep.default_item_id(name, await self.dictionary(hotel_id, name, lang))
+                if found:
+                    break
+        except AppException:
+            ttl = DEFAULT_TYPE_RETRY
+        _default_type_cache[key] = (time.monotonic() + ttl, found)
+        return found
+
+    async def with_type_defaults(self, hotel_id: UUID, cfg: dict) -> dict:
+        """Sozlama + amaldagi standart tashrif maqsadi va mehmon turi.
+
+        Sozlamada tanlangani ustun; tanlanmagan bo'lsa ma'lumotnomadan nom
+        bo'yicha olinadi — xodim har mehmonda ikkita ro'yxatni ochmasin."""
+        if not cfg["enabled"] or all(cfg[field] for field in DEFAULT_TYPE_DICTIONARIES):
+            return cfg
+        out = dict(cfg)
+        for field, name in DEFAULT_TYPE_DICTIONARIES.items():
+            if not out[field]:
+                out[field] = await self._named_default(hotel_id, cfg, name)
+        return out
+
+    async def dictionary_default(self, hotel_id: UUID, name: str) -> int | None:
+        """Ma'lumotnomaning amaldagi standart yozuvi (faqat tashrif maqsadi va
+        mehmon turida bor)."""
+        for field, dictionary in DEFAULT_TYPE_DICTIONARIES.items():
+            if dictionary == name:
+                cfg = await self.config(hotel_id)
+                return cfg[field] or await self._named_default(hotel_id, cfg, name)
+        return None
+
     async def rooms(self, hotel_id: UUID) -> list[dict]:
         """E-mehmon'dagi xonalar ro'yxati (`propiska` uchun)."""
         cfg = await self.config(hotel_id)
@@ -488,12 +542,16 @@ class EmehmonService:
                     retry = 0
                 _lookup_block[scope] = now + min(max(retry, 60), 6 * 3600)
             return result
-        result = {
-            "found": True,
-            "person": ep.person_from_lookup(reply.data),
-            "source": reply.data.get("source"),
-            "birth_place": reply.data.get("birthPlace"),
-        }
+        person = ep.person_from_lookup(reply.data)
+        result = {"found": True, "person": person, **ep.lookup_extras(reply.data)}
+        local = body["id_citizen"] in ep.LOCAL_CITIZENS
+        if not (person.get("surname") and person.get("sex") if local else person.get("person_id")):
+            # Javob keldi, lekin kutilgan maydonlar yo'q — tarkibi hujjatdagidan
+            # farq qiladi. Jurnalga faqat maydon NOMLARI yoziladi (qiymatsiz)
+            logger.warning(
+                "E-mehmon person-lookup: kutilmagan javob tarkibi (%s), maydonlar: %s",
+                "mahalliy" if local else "chet ellik", ", ".join(ep.lookup_shape(reply.data)) or "—",
+            )
         _lookup_cache[key] = (now + LOOKUP_FOUND_TTL, result)
         _lookup_misses[scope] = 0
         _lookup_auto_pause.pop(scope, None)
@@ -645,6 +703,9 @@ class EmehmonService:
             })
         if previous:
             form.update({k: previous[k] for k in PERSONAL_FIELDS if previous.get(k)})
+        if not form.get("sex"):
+            # Jins hali noma'lum — PINFL (JSHSHIR) birinchi raqami uni bildiradi
+            form["sex"] = ep.sex_from_pinfl(form.get("pinfl"), form.get("birth_date"))
         form["visit_type_id"] = cfg["default_visit_type_id"]
         form["guest_type_id"] = cfg["default_guest_type_id"]
         return form
@@ -726,7 +787,7 @@ class EmehmonService:
 
     async def sheet(self, hotel_id: UUID, reservation_id: UUID) -> dict:
         """Bronning E-mehmon varag'i: mehmonlar, holatlari va to'ldirilgan shakllar."""
-        cfg = await self.config(hotel_id)
+        cfg = await self.with_type_defaults(hotel_id, await self.config(hotel_id))
         reservation = await self._reservation(hotel_id, reservation_id)
         now = _now()
         arrival = (await self._arrivals(hotel_id, [reservation])).get(reservation.id)
@@ -793,11 +854,20 @@ class EmehmonService:
         name = " ".join(filter(None, [guest.last_name, guest.first_name])) if guest else None
         return name or (person or {}).get("name") or "—"
 
+    @staticmethod
+    def _fill_blank_surname(guest: Guest | None, form: dict) -> None:
+        """Mehmon FAMILIYASIZ saqlangan bo'lsa — shakldagi (rasmiy bazadan
+        kelgan yoki xodim kiritgan) familiya kartasiga ham yoziladi. Bor
+        familiya ustiga hech qachon yozilmaydi."""
+        if guest is not None and not (guest.last_name or "").strip() and form.get("surname"):
+            guest.last_name = ep.display_name(form["surname"])
+
     async def profiles(self, hotel_id: UUID, guest_ids: list[UUID]) -> dict:
         """Mehmonlarning E-mehmon uchun ma'lum ma'lumoti (bron oynasi uchun):
         mehmon kartasi va avvalgi ro'yxatlaridan yig'ilgan shakl + nima
-        yetishmayotgani. Tarmoqqa chiqmaydi."""
-        cfg = await self.config(hotel_id)
+        yetishmayotgani. Mehmon haqida tarmoqqa hech narsa chiqmaydi (standart
+        tashrif maqsadi / mehmon turi keshlangan ma'lumotnomadan olinadi)."""
+        cfg = await self.with_type_defaults(hotel_id, await self.config(hotel_id))
         ids = list(dict.fromkeys(g for g in guest_ids if g))[:20]
         guests = await self._guests(ids)
         previous = await self._previous_forms(hotel_id, ids)
@@ -854,6 +924,7 @@ class EmehmonService:
             clean = ep.strip_stay(ep.clean_form(item.get("form")))
             if not clean["citizen_id"] and guest is not None:
                 clean["citizen_id"] = ep.citizen_id_for(guest.nationality, None)
+            self._fill_blank_surname(guest, clean)
             if row is None or state == ST_NONE:
                 row = EmehmonRegistration(
                     hotel_id=hotel_id,
@@ -906,6 +977,7 @@ class EmehmonService:
         reservation = await self._reservation(hotel_id, reservation_id)
         if reservation.status != STAYING:
             return out
+        cfg = await self.with_type_defaults(hotel_id, cfg)
         now = _now()
         arrival = (await self._arrivals(hotel_id, [reservation])).get(reservation.id)
         persons = [p for p in self._persons(reservation, arrival) if p["present"]]
@@ -1056,7 +1128,7 @@ class EmehmonService:
                 self.session.add(row)
             row.full_name = (
                 " ".join(filter(None, [clean["surname"], clean["firstname"]]))
-                or (f"{guest.last_name} {guest.first_name}" if guest else None)
+                or (self._guest_name(guest) if guest else None)
             )
             row.passport_number = clean["passport_number"]
             row.environment = cfg["environment"]
@@ -1092,6 +1164,7 @@ class EmehmonService:
             row.response = data
             row.registered_at = _now()
             row.registered_by = _uuid(user_id)
+            self._fill_blank_surname(guest, clean)
             resolved = ep.person_from_lookup(data.get("resolved_person"))
             if resolved:
                 # E-mehmon IIV bazasidan topgan ma'lumot (masalan PINFL) —
