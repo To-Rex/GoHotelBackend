@@ -2535,7 +2535,7 @@ A cashier may hand over the drawer **up to a daily cut** instead of "everything 
 
 **POST /files/upload**
 
-- Auth: required
+- Auth: ADMIN/SUPER_ADMIN or `file.upload`; for `entity_type=guest` also any of `guest.create`, `guest.update`, `reservation.create`, `reservation.update` (reception staff)
 - Content-Type: `multipart/form-data`
 - Description: Upload a file to MinIO storage
 - Fields:

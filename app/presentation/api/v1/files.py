@@ -1,6 +1,6 @@
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Path, Query, UploadFile, File, Form
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, UploadFile, File, Form
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
@@ -72,6 +72,27 @@ async def _assert_entity_visible(
         raise NotFoundException("Entity not found", "ENTITY_NOT_FOUND")
 
 
+#: Mehmon surati/hujjati: mehmonni ro'yxatga oladigan yoki bron ochadigan
+#: xodim (qabulxona) `file.upload` ruxsatisiz ham yuklaydi. Boshqa obyektlar
+#: (xodim, xarajat, muammo, ...) uchun avvalgidek `file.upload` shart.
+GUEST_FILE_UPLOAD_CODES = (
+    "file.upload",
+    "guest.create",
+    "guest.update",
+    "reservation.create",
+    "reservation.update",
+)
+
+
+def _assert_can_upload(entity_type: str, current_user: dict) -> None:
+    if current_user.get("user_type") in ("ADMIN", "SUPER_ADMIN"):
+        return
+    codes = GUEST_FILE_UPLOAD_CODES if entity_type == "guest" else ("file.upload",)
+    granted = current_user.get("permissions") or []
+    if not any(code in granted for code in codes):
+        raise HTTPException(status_code=403, detail="Missing required permission: file.upload")
+
+
 @router.post("/upload")
 async def upload_file_endpoint(
     file: UploadFile = File(),
@@ -80,8 +101,9 @@ async def upload_file_endpoint(
     category: str | None = Form(default=None),
     hotel_id: UUID | None = Query(default=None),
     session: AsyncSession = Depends(get_db),
-    current_user: dict = Depends(require_permission("file.upload")),
+    current_user: dict = Depends(get_current_user),
 ):
+    _assert_can_upload(entity_type, current_user)
     if current_user["user_type"] == "SUPER_ADMIN":
         if not hotel_id:
             raise ForbiddenException("Hotel ID required for SUPER_ADMIN")

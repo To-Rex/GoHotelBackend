@@ -12,7 +12,9 @@ from types import SimpleNamespace
 import pytest
 
 from app.core.exceptions import NotFoundException
-from app.presentation.api.v1.files import _assert_entity_visible
+from fastapi import HTTPException
+
+from app.presentation.api.v1.files import _assert_can_upload, _assert_entity_visible
 
 HOTEL = uuid.uuid4()
 
@@ -82,3 +84,35 @@ def test_allow_missing_permits_orphan_cleanup():
             session, "task", uuid.uuid4(), HOTEL, user(), allow_missing=True
         )
     )
+
+
+# --- yuklash ruxsati: mehmon suratini qabulxona xodimi ham yuklaydi ---
+
+
+def staff(*perms, user_type="EMPLOYEE"):
+    return {**user(user_type), "permissions": list(perms)}
+
+
+@pytest.mark.parametrize(
+    "perm", ["file.upload", "guest.create", "guest.update", "reservation.create", "reservation.update"]
+)
+def test_reception_staff_can_upload_guest_photo(perm):
+    _assert_can_upload("guest", staff(perm))
+
+
+def test_staff_without_reception_permissions_cannot_upload_guest_photo():
+    with pytest.raises(HTTPException) as exc:
+        _assert_can_upload("guest", staff("housekeeping.task.read", "reservation.read"))
+    assert exc.value.status_code == 403
+
+
+@pytest.mark.parametrize("entity_type", ["user", "expense", "problem", "task", "Guest", " guest"])
+def test_other_entities_still_need_file_upload(entity_type):
+    with pytest.raises(HTTPException):
+        _assert_can_upload(entity_type, staff("guest.create", "reservation.create"))
+    _assert_can_upload(entity_type, staff("file.upload"))
+
+
+@pytest.mark.parametrize("user_type", ["ADMIN", "SUPER_ADMIN"])
+def test_admins_upload_without_permissions(user_type):
+    _assert_can_upload("expense", staff(user_type=user_type))
