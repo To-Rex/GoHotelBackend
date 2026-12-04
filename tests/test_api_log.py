@@ -347,6 +347,81 @@ async def _db_checks():
 
 asyncio.run(_db_checks())
 
+print("Mijoz xabari (yetib kelmagan so'rovlar):")
+from types import SimpleNamespace
+
+from pydantic import ValidationError
+
+from app.presentation.api.v1 import client_errors
+
+
+def _reporter(user_id="u1"):
+    return SimpleNamespace(
+        state=SimpleNamespace(api_log_context={
+            "hotel_id": "h1", "branch_id": "b1", "user_id": user_id, "user_type": "EMPLOYEE",
+        }),
+        client=SimpleNamespace(host="10.0.0.9"),
+        headers={"user-agent": "Chrome"},
+    )
+
+
+def _failure(**extra):
+    item = {
+        "id": "c1", "method": "post", "path": "/api/v1/files/upload?hotel_id=h1",
+        "age_ms": 5 * 60_000, "duration_ms": 61_200, "code": "ERR_NETWORK",
+        "message": "Network Error", "content_type": "multipart/form-data",
+        "size": 2_400_000, "page": "/reservations", "online": True, "network": "3g", "count": 3,
+    }
+    return client_errors.ClientFailure(**{**item, **extra}).model_dump()
+
+
+api_log.clear()
+check("yozildi", api_log.record_client_failures([_failure()], _reporter()), 1)
+row = api_log.snapshot()["items"][0]
+check("holat — yetib kelmagan", row["status"], api_log.CLIENT_FAILURE_STATUS)
+check("metod va manzil", (row["method"], row["path"]), ("POST", "/api/v1/files/upload?hotel_id=h1"))
+check("kontekst xabar yuborgan sessiyadan", (row["hotel_id"], row["user_id"], row["ip"]), ("h1", "u1", "10.0.0.9"))
+age = (datetime.now(timezone.utc) - datetime.fromisoformat(row["ts"])).total_seconds()
+check("vaqt — xato yuz bergan payt (5 daqiqa oldin)", 295 <= age <= 310, True)
+check("tana yozilmaydi — faqat turi va hajmi", row["request_body"],
+      "<multipart/form-data; 2400000 bayt — yuborilmadi, tana yozilmaydi>")
+check("izoh: sabab, internet, sahifa, takror, kechikish",
+      all(p in row["error"] for p in ("ERR_NETWORK — Network Error", "internet: bor (3g)",
+                                      "Sahifa: /reservations", "3 marta", "5 daqiqa kechikib")), True)
+check("kutilgan vaqt", row["duration_ms"], 61200.0)
+check("bazada saqlanadi (qoida)", (api_log.CLIENT_FAILURE_STATUS >= api_log.ERROR_STATUS_FROM,
+                                     row["id"] in api_log.live_error_ids()), (True, True))
+check("qayta yuborilsa takrorlanmaydi", api_log.record_client_failures([_failure()], _reporter()), 0)
+check("boshqa foydalanuvchining shu id si — alohida yozuv",
+      api_log.record_client_failures([_failure()], _reporter("u2")), 1)
+check("holat filtri bilan topiladi", len(api_log.snapshot(status="499")["items"]), 2)
+check("mijoz xatolari sinfida", len(api_log.snapshot(status="4xx")["items"]), 2)
+api_log.clear()
+many = [_failure(id=f"x{i}") for i in range(80)]
+check("bitta xabarda 50 tadan ortig'i olinmaydi", api_log.record_client_failures(many, _reporter()), 50)
+api_log.clear()
+api_log.record_client_failures(
+    [_failure(id="old", age_ms=40 * 86_400_000, path="/" + "a" * 5000, message="m" * 5000,
+              content_type=None, size=None, online=None, count=1)], _reporter())
+row = api_log.snapshot()["items"][0]
+age_days = (datetime.now(timezone.utc) - datetime.fromisoformat(row["ts"])).days
+check("juda eski vaqt saqlash muddati bilan cheklanadi", age_days, 3)
+check("uzun matnlar qirqiladi", (len(row["path"]), len(row["error"]) < 1000), (2000, True))
+check("tana ma'lum bo'lmasa — bo'sh", row["request_body"], None)
+check("xabar manzili jurnalga yozilmaydi", api_log._should_capture("POST", "/api/v1/client-errors"), False)
+
+
+def _invalid(**extra):
+    try:
+        _failure(**extra)
+    except ValidationError:
+        return True
+    return False
+
+
+check("noto'g'ri xabar rad etiladi", (_invalid(id=""), _invalid(age_ms=-1), _invalid(count=0)), (True, True, True))
+api_log.clear()
+
 print()
 print(f"Jami: {ok} OK, {fail} XATO")
 sys.exit(1 if fail else 0)

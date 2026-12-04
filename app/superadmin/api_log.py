@@ -23,6 +23,11 @@ holat, davomiylik, mehmonxona/foydalanuvchi) jonli ko'rishi uchun. Qoidalar:
   foydalanuvchi va uning turi ham yoziladi — panel ular bo'yicha filtrlaydi.
 * Jurnalni ko'rish endpointlarining o'zi yozilmaydi — panel ochiq turganda
   jurnal o'z so'rovlari bilan to'lib qolmasin.
+* **Yetib kelmagan so'rovlar.** Brauzer serverdan javob OLMAGAN so'rovni
+  (internet uzildi, ulanish kesildi) server ko'rmaydi. Mijoz ularni eslab
+  qoladi va aloqa tiklangach xabar qiladi (`record_client_failures`) — ular
+  jurnalga `CLIENT_FAILURE_STATUS` holati bilan tushadi va boshqa xatolar
+  kabi bazada saqlanadi.
 """
 from __future__ import annotations
 
@@ -78,9 +83,20 @@ PURGE_INTERVAL_SECONDS = 600
 #: Bitta so'rovda bazadan o'qiladigan saqlangan xatolar chegarasi.
 STORED_MAX_ROWS = 2000
 
-#: O'zi-o'zini yozmasin: jurnal endpointlari va hujjat sahifalari.
+#: Mijoz (brauzer) xabar bergan, serverdan javob OLINMAGAN so'rovning holati.
+#: Haqiqiy HTTP kodi emas — server uni hech qachon qaytarmaydi (nginx'dagi
+#: "mijoz javobni olmadi" kodi bilan bir ma'noda). 4xx bo'lgani uchun boshqa
+#: xatolar kabi bazada saqlanadi va holat filtri bilan topiladi.
+CLIENT_FAILURE_STATUS = 499
+
+#: Mijozning bitta xabarida qabul qilinadigan yozuvlar chegarasi.
+CLIENT_FAILURES_MAX = 50
+
+#: O'zi-o'zini yozmasin: jurnal endpointlari va hujjat sahifalari. Mijoz
+#: xabari ham — uning ichidagi yozuvlar jurnalga alohida tushadi.
 _SKIP_PREFIXES = (
     "/api/v1/superadmin/api-logs",
+    "/api/v1/client-errors",
     "/docs",
     "/redoc",
     "/openapi.json",
@@ -337,6 +353,96 @@ async def middleware(request: Request, call_next):
     )
     _schedule_persist(entry)
     return response
+
+
+# ------------------------------------------------- mijoz xabari (yetib kelmagan)
+
+
+def _short(value: Any, cap: int) -> str:
+    return str(value or "").strip()[:cap]
+
+
+def _span(delta: timedelta) -> str:
+    seconds = int(delta.total_seconds())
+    if seconds < 90:
+        return f"{seconds} soniya"
+    if seconds < 5400:
+        return f"{round(seconds / 60)} daqiqa"
+    return f"{round(seconds / 3600)} soat"
+
+
+def _client_failure_text(item: dict, delay: timedelta) -> str:
+    cause = " — ".join(
+        p for p in (_short(item.get("code"), 60), _short(item.get("message"), 300)) if p
+    )
+    lines = [
+        "Mijoz xabari: brauzer bu so'rovga serverdan javob olmadi (so'rov "
+        "serverga yetib kelmagan yoki javob yo'lda uzilgan).",
+        f"Xato: {cause or 'aniqlanmadi'}",
+    ]
+    if item.get("online") is not None:
+        state = "bor" if item["online"] else "yo'q"
+        network = _short(item.get("network"), 40)
+        lines.append(f"Brauzerda internet: {state}" + (f" ({network})" if network else ""))
+    page = _short(item.get("page"), 300)
+    if page:
+        lines.append(f"Sahifa: {page}")
+    count = int(item.get("count") or 1)
+    if count > 1:
+        lines.append(f"Takrorlandi: {count} marta (birinchisining vaqti ko'rsatilgan)")
+    lines.append(f"Xabar serverga {_span(delay)} kechikib yetdi.")
+    return "\n".join(lines)
+
+
+def record_client_failures(items: list[dict], request: Request) -> int:
+    """Mijoz xabar bergan, javob olinmagan so'rovlarni jurnalga yozadi.
+
+    Xabar keyinroq (aloqa tiklangach) keladi, shuning uchun yozuv vaqti —
+    hozirgi server vaqti minus mijoz o'lchagan `age_ms`: mijoz soati noto'g'ri
+    bo'lsa ham vaqt to'g'ri chiqadi. So'rov tanasi HECH QACHON yuborilmaydi —
+    faqat turi va hajmi. Kontekst (mehmonxona/foydalanuvchi) xabarni yuborgan
+    sessiyadan olinadi. Qaytadi: yangi yozilganlar soni.
+    """
+    context = _context(request)
+    ip = request.client.host if request.client else None
+    user_agent = request.headers.get("user-agent")
+    known = {r["id"] for r in list(_entries)}
+    now = datetime.now(timezone.utc)
+    max_age_ms = max(retention_days(), 1) * 86_400_000
+    saved = 0
+    for item in items[:CLIENT_FAILURES_MAX]:
+        # Kalit foydalanuvchi + mijoz bergan id dan: xabar qayta yuborilsa
+        # (javobi yo'lda yo'qolgan bo'lsa) yozuv takrorlanmaydi va begona
+        # yozuvning kalitini egallab bo'lmaydi
+        entry_id = uuid.uuid5(
+            uuid.NAMESPACE_URL, f"{context.get('user_id')}:{item.get('id')}"
+        ).hex
+        if entry_id in known:
+            continue
+        known.add(entry_id)
+        delay = timedelta(milliseconds=min(max(float(item.get("age_ms") or 0), 0), max_age_ms))
+        kind = _short(item.get("content_type"), 80)
+        size = item.get("size")
+        body = None
+        if kind or size:
+            body = f"<{kind or 'tana'}; {int(size or 0)} bayt — yuborilmadi, tana yozilmaydi>"
+        entry = _record(
+            method=_short(item.get("method"), 10).upper() or "GET",
+            path=_short(item.get("path"), 2000) or "?",
+            status=CLIENT_FAILURE_STATUS,
+            duration_ms=min(max(float(item.get("duration_ms") or 0), 0), 86_400_000),
+            ip=ip,
+            request_body=body,
+            response_body=None,
+            error=_client_failure_text(item, delay),
+            user_agent=user_agent,
+            **context,
+        )
+        entry["id"] = entry_id
+        entry["ts"] = (now - delay).isoformat()
+        _schedule_persist(entry)
+        saved += 1
+    return saved
 
 
 # ------------------------------------------------------------ bazada saqlash

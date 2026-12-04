@@ -2533,6 +2533,13 @@ A cashier may hand over the drawer **up to a daily cut** instead of "everything 
 
 ### Files (MinIO)
 
+**POST /client-errors**
+
+- Auth: required (any signed-in user)
+- Description: the web app reports requests that got **no server response** (internet dropped, connection cut). They appear in the panel request journal with status `499` («Yetib kelmagan») and are kept like other errors (`API_ERROR_LOG_RETENTION_DAYS`). Request bodies are never sent — only content type and size. The report request itself is not journaled.
+- Body: `{"items": [{"id", "method", "path", "age_ms", "duration_ms", "code", "message", "content_type", "size", "page", "online", "network", "count"}]}` — `id` is a client key (a repeated report is not duplicated), `age_ms` is how long ago the failure happened (server computes the time), at most 50 items per report (the rest are ignored), long texts are clipped
+- Response: `{"saved": <new entries>}`
+
 **POST /files/upload**
 
 - Auth: ADMIN/SUPER_ADMIN or `file.upload`; for `entity_type=guest` also any of `guest.create`, `guest.update`, `reservation.create`, `reservation.update` (reception staff)
