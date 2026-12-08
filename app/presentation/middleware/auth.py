@@ -237,3 +237,23 @@ def require_permission(permission_code: str):
         return current_user
 
     return permission_checker
+
+
+def require_any_permission(*permission_codes: str):
+    """Ro'yxatdagi ruxsatlardan kamida bittasi bo'lsa o'tadi; administrator
+    va tizim ma'muri — `require_permission` dagidek — har doim."""
+
+    async def permission_checker(
+        current_user: dict = Depends(get_current_user),
+    ) -> dict:
+        if current_user.get("user_type", "") in ("SUPER_ADMIN", "ADMIN"):
+            return current_user
+        permissions = current_user.get("permissions", [])
+        if not any(code in permissions for code in permission_codes):
+            raise HTTPException(
+                status_code=403,
+                detail=f"Missing required permission: {' | '.join(permission_codes)}",
+            )
+        return current_user
+
+    return permission_checker

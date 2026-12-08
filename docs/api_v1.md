@@ -2533,6 +2533,13 @@ A cashier may hand over the drawer **up to a daily cut** instead of "everything 
 
 ### Files (MinIO)
 
+**POST /exports/xlsx**
+
+- Auth: ADMIN/SUPER_ADMIN or any of `finance.view` (accountant), `shift.force_close` (manager)
+- Description: turns the table(s) the web app shows (Expenses, Finance) into a styled `.xlsx` file — header, column widths, filter, money/date formats and a totals row. Nothing is read from the database: the file is built only from the rows in the request. Text is never treated as a formula.
+- Body: `{"title", "sheets": [{"name", "total_label"?, "columns": [{"key", "label", "kind"?}], "rows": [{key: value}]}]}` — `kind` is `text | money | number | date | datetime` (guessed from the values when omitted); up to 12 sheets, 40 columns and 20 000 rows per sheet; cell values are strings, numbers, booleans or null
+- Response: the file (`Content-Disposition: attachment`)
+
 **POST /client-errors**
 
 - Auth: required (any signed-in user)

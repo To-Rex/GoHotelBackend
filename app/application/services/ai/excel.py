@@ -72,7 +72,10 @@ def _cell_value(v, kind: str):
 
 
 def build_workbook(sheets: list[dict], title: str | None = None) -> tuple[bytes, int]:
-    """sheets: [{name, rows: [dict], columns: [key], labels: {key: label}}] -> (xlsx baytlari, jami qatorlar)."""
+    """sheets: [{name, rows: [dict], columns: [key], labels: {key: label}}] -> (xlsx baytlari, jami qatorlar).
+
+    Ixtiyoriy: `kinds` {key: text|money|number|date|datetime} — ustun turi
+    aniq berilsa taxmin qilinmaydi; `total_label` — "Jami" qatori nomi."""
     wb = Workbook()
     wb.remove(wb.active)
     used: set[str] = set()
@@ -82,7 +85,8 @@ def build_workbook(sheets: list[dict], title: str | None = None) -> tuple[bytes,
         cols = sheet.get("columns") or (list(rows[0].keys()) if rows else [])
         labels = sheet.get("labels") or {}
         ws = wb.create_sheet(_sheet_title(sheet.get("name") or title or "Hisobot", used))
-        kinds = {c: column_kind(rows, c) for c in cols}
+        given = sheet.get("kinds") or {}
+        kinds = {c: given.get(c) or column_kind(rows, c) for c in cols}
         ws.append([label_for(c, labels) for c in cols])
         for cell in ws[1]:
             cell.font = Font(bold=True, color="FFFFFF")
@@ -130,7 +134,7 @@ def build_workbook(sheets: list[dict], title: str | None = None) -> tuple[bytes,
             numeric = [i for i, c in enumerate(cols, start=1) if kinds[c] in ("money",)]
             if numeric:
                 total_row = len(rows) + 2
-                ws.cell(row=total_row, column=1, value="Jami").font = Font(bold=True)
+                ws.cell(row=total_row, column=1, value=sheet.get("total_label") or "Jami").font = Font(bold=True)
                 for i in numeric:
                     letter = get_column_letter(i)
                     cell = ws.cell(row=total_row, column=i, value=f"=SUBTOTAL(109,{letter}2:{letter}{len(rows) + 1})")
