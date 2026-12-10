@@ -50,8 +50,10 @@ class Db:
     """
 
     def __init__(
-        self, payments=(), shop=(), expenses=(), sessions=(), users=(), join_rows=()
+        self, payments=(), shop=(), expenses=(), sessions=(), users=(), join_rows=(),
+        incomes=(),
     ):
+        self.incomes = list(incomes)
         self.payments = list(payments)
         self.shop = list(shop)
         self.expenses = list(expenses)
@@ -69,6 +71,8 @@ class Db:
             return Rows(self.payments)
         if "FROM expenses" in sql:
             return Rows(self.expenses)
+        if "FROM incomes" in sql:
+            return Rows(self.incomes)
         if "JOIN users" in sql:
             return Rows(self.join_rows)
         if "FROM users" in sql:

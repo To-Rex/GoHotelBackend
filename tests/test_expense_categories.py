@@ -405,13 +405,14 @@ def test_core_table_matches_orm_model():
     orm = {c.name for c in ExpenseCategory.__table__.columns}
     core = {c.name for c in EXPENSE_CATEGORIES.columns}
     assert core <= orm
-    assert {"created_by"} == orm - core
+    # `kind` — keyin qo'shilgan ustun (standart qiymati bazada: "expense")
+    assert {"created_by", "kind"} == orm - core
 
 
 def test_unique_name_index_compiles_for_postgresql():
     from sqlalchemy.dialects import postgresql
     from sqlalchemy.schema import CreateIndex
 
-    index = next(i for i in ExpenseCategory.__table__.indexes if i.name == "ux_expense_categories_hotel_name")
+    index = next(i for i in ExpenseCategory.__table__.indexes if i.name == "ux_expense_categories_hotel_kind_name")
     sql = str(CreateIndex(index).compile(dialect=postgresql.dialect()))
-    assert "UNIQUE" in sql and "lower(name)" in sql and "hotel_id" in sql
+    assert "UNIQUE" in sql and "lower(name)" in sql and "hotel_id" in sql and "kind" in sql

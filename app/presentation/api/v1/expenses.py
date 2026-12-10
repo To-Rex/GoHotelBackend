@@ -10,7 +10,8 @@ sozlovchi (expense_service.can_edit_expenses). Kim kiritgani va qachon
 kiritilgani o'zgarmaydi; har tahrir `edit_history` da va audit jurnalida.
 
 Toifalar (`/expenses/categories`): mehmonxonaning tanlash ro'yxati — nom,
-belgi, rang, tartib. O'qish hammaga; qo'shish, qayta nomlash, arxivlash
+belgi, rang, tartib. `?kind=income` — KIRIM toifalari (Moliya →
+Kirim-chiqim), standart holat — xarajat toifalari. O'qish hammaga; qo'shish, qayta nomlash, arxivlash
 ADMIN/SUPER_ADMIN va expense.delete ruxsati borlarga
 (expense_category_service).
 """
@@ -133,6 +134,9 @@ def _scope_hotel_id(current_user: dict, hotel_id: UUID | None) -> UUID:
 
 _expense_dict = expense_dict
 
+#: Toifalar ro'yxati turi: xarajat (standart) yoki kirim toifalari
+CategoryKind = Literal["expense", "income"]
+
 
 # ----------------------------------------------------------- toifalar --
 
@@ -140,6 +144,7 @@ _expense_dict = expense_dict
 @router.get("/categories")
 async def list_expense_categories(
     include_archived: bool = Query(default=False),
+    kind: CategoryKind = Query(default="expense"),
     hotel_id: UUID | None = Query(default=None),
     session: AsyncSession = Depends(get_db),
     current_user: dict = Depends(get_current_user),
@@ -150,36 +155,39 @@ async def list_expense_categories(
     `can_manage` — shu foydalanuvchi ro'yxatni o'zgartira oladimi (mijoz
     tugmalarni shunga qarab ko'rsatadi; server baribir qayta tekshiradi)."""
     h_id = _scope_hotel_id(current_user, hotel_id)
-    items = await ExpenseCategoryService(session).list_categories(h_id, include_archived)
+    items = await ExpenseCategoryService(session, kind).list_categories(h_id, include_archived)
     return {"items": items, "can_manage": can_manage_categories(current_user)}
 
 
 @router.post("/categories")
 async def create_expense_category(
     data: ExpenseCategoryCreateRequest,
+    kind: CategoryKind = Query(default="expense"),
     hotel_id: UUID | None = Query(default=None),
     session: AsyncSession = Depends(get_db),
     current_user: dict = Depends(get_current_user),
 ):
     h_id = _scope_hotel_id(current_user, hotel_id)
-    return await ExpenseCategoryService(session).create(h_id, data.model_dump(), current_user)
+    return await ExpenseCategoryService(session, kind).create(h_id, data.model_dump(), current_user)
 
 
 @router.put("/categories/reorder")
 async def reorder_expense_categories(
     data: ExpenseCategoryReorderRequest,
+    kind: CategoryKind = Query(default="expense"),
     hotel_id: UUID | None = Query(default=None),
     session: AsyncSession = Depends(get_db),
     current_user: dict = Depends(get_current_user),
 ):
     h_id = _scope_hotel_id(current_user, hotel_id)
-    return await ExpenseCategoryService(session).reorder(h_id, data.ids, current_user)
+    return await ExpenseCategoryService(session, kind).reorder(h_id, data.ids, current_user)
 
 
 @router.put("/categories/{category_id}")
 async def update_expense_category(
     data: ExpenseCategoryUpdateRequest,
     category_id: UUID = Path(),
+    kind: CategoryKind = Query(default="expense"),
     hotel_id: UUID | None = Query(default=None),
     session: AsyncSession = Depends(get_db),
     current_user: dict = Depends(get_current_user),
@@ -187,7 +195,7 @@ async def update_expense_category(
     """Nom o'zgarsa shu mehmonxonaning xarajatlaridagi toifa nomi ham
     o'zgaradi — javobdagi `renamed_expenses` nechta qator ekanini aytadi."""
     h_id = _scope_hotel_id(current_user, hotel_id)
-    return await ExpenseCategoryService(session).update(
+    return await ExpenseCategoryService(session, kind).update(
         h_id, category_id, data.model_dump(exclude_unset=True), current_user
     )
 
@@ -195,6 +203,7 @@ async def update_expense_category(
 @router.delete("/categories/{category_id}")
 async def delete_expense_category(
     category_id: UUID = Path(),
+    kind: CategoryKind = Query(default="expense"),
     hotel_id: UUID | None = Query(default=None),
     session: AsyncSession = Depends(get_db),
     current_user: dict = Depends(get_current_user),
@@ -202,7 +211,7 @@ async def delete_expense_category(
     """Ishlatilmagan toifa o'chadi; xarajati bor toifa ARXIVGA tushadi
     (`archived: true`) — eski xarajatlar o'z toifasida qoladi."""
     h_id = _scope_hotel_id(current_user, hotel_id)
-    return await ExpenseCategoryService(session).delete(h_id, category_id, current_user)
+    return await ExpenseCategoryService(session, kind).delete(h_id, category_id, current_user)
 
 
 # ---------------------------------------------------------- xarajatlar --

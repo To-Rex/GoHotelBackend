@@ -192,6 +192,9 @@ def test_repairs_cover_every_business_date_column():
         "reservations.check_in_date",
         "reservations.check_out_date",
     }
+    # Tuzatish kerak emas: jadval mahalliy sana (`hotel_today`) joriy
+    # etilgandan KEYIN paydo bo'lgan — unda noto'g'ri kunga yozilgan qator yo'q
+    born_local = {"incomes.income_date"}
     covered = {f"{r.table}.{r.column}" for r in REPAIRS}
     covered |= {f"{r.table}.{name}" for r in REPAIRS for name, _ in r.derived}
     date_columns = {
@@ -200,4 +203,4 @@ def test_repairs_cover_every_business_date_column():
         for c in t.c
         if isinstance(c.type, sa.Date)
     }
-    assert date_columns - covered - not_stamped_by_server == set()
+    assert date_columns - covered - not_stamped_by_server - born_local == set()

@@ -18,6 +18,11 @@ uch qoida kelib chiqadi:
   yoziladi. Mavjud mehmonxonalarga ular migratsiyada kiritilgan.
   Keyin administrator nimani qoldirsa — shu.
 
+KIRIM TOIFALARI ham shu jadvalda (`kind = "income"`), o'z ro'yxati
+bilan: `ExpenseCategoryService(session, kind="income")`. Qoidalar bir
+xil, faqat nomlar `incomes.category` da yashaydi. Standart (`kind`
+berilmagan) holat — avvalgidek xarajat toifalari.
+
 Kim boshqaradi: ADMIN/SUPER_ADMIN va `expense.delete` ruxsati bor xodim
 (xarajatni o'chira oladigan menejer/buxgalter). O'qish va tanlash —
 xarajat kirita oladigan har bir xodimga.
@@ -37,13 +42,18 @@ from app.core.exceptions import (
 )
 from app.infrastructure.database.models.expense import Expense
 from app.infrastructure.database.models.expense_category import ExpenseCategory
+from app.infrastructure.database.models.income import Income
 from app.shared.expense_categories import (
+    CATEGORY_KINDS,
     COLORS,
     ICONS,
     IMPORTED_COLOR,
     IMPORTED_ICON,
     MAX_NAME_LENGTH,
+    KIND_EXPENSE,
+    KIND_INCOME,
     OTHER_NAME,
+    default_income_rows,
     default_rows,
     name_key,
     normalize_name,
@@ -102,15 +112,20 @@ def _clean_color(color: str | None) -> str | None:
 
 
 class ExpenseCategoryService:
-    def __init__(self, session: AsyncSession):
+    def __init__(self, session: AsyncSession, kind: str = KIND_EXPENSE):
+        if kind not in CATEGORY_KINDS:
+            raise ValidationException(f"Noma'lum toifa turi: {kind}", "INVALID_CATEGORY_KIND")
         self.session = session
+        self.kind = kind
+        #: Toifa nomi yashaydigan jadval: xarajatlar yoki kirimlar
+        self.model = Income if kind == KIND_INCOME else Expense
 
     # ------------------------------------------------------- o'qish --
 
     async def _rows(self, hotel_id: UUID) -> list[ExpenseCategory]:
         stmt = (
             select(ExpenseCategory)
-            .where(ExpenseCategory.hotel_id == hotel_id)
+            .where(ExpenseCategory.hotel_id == hotel_id, ExpenseCategory.kind == self.kind)
             .order_by(ExpenseCategory.sort_order, ExpenseCategory.created_at, ExpenseCategory.name)
         )
         return list((await self.session.execute(stmt)).scalars().all())
@@ -122,14 +137,15 @@ class ExpenseCategoryService:
         boshqa filialda ishlatilgan toifani "ishlatilmagan" deb o'chirib
         yuborish mumkin emas.
         """
+        model = self.model
         stmt = (
             select(
-                func.lower(Expense.category),
-                func.count(Expense.id),
-                func.coalesce(func.sum(Expense.amount), 0),
+                func.lower(model.category),
+                func.count(model.id),
+                func.coalesce(func.sum(model.amount), 0),
             )
-            .where(Expense.hotel_id == hotel_id, Expense.category.is_not(None))
-            .group_by(func.lower(Expense.category))
+            .where(model.hotel_id == hotel_id, model.category.is_not(None))
+            .group_by(func.lower(model.category))
             .execution_options(all_branches=True)
         )
         usage: dict[str, tuple[int, float]] = {}
@@ -147,6 +163,7 @@ class ExpenseCategoryService:
         return {
             "id": str(row.id),
             "hotel_id": str(row.hotel_id),
+            "kind": row.kind or KIND_EXPENSE,
             "name": row.name,
             "icon": row.icon,
             "color": row.color,
@@ -172,7 +189,8 @@ class ExpenseCategoryService:
 
     async def _seed_defaults(self, hotel_id: UUID) -> list[ExpenseCategory]:
         """Birorta toifasi yo'q mehmonxonaga standart ro'yxat."""
-        rows = [ExpenseCategory(**data) for data in default_rows(hotel_id)]
+        defaults = default_income_rows if self.kind == KIND_INCOME else default_rows
+        rows = [ExpenseCategory(**data) for data in defaults(hotel_id)]
         self.session.add_all(rows)
         await self.session.flush()
         return await self._rows(hotel_id)
@@ -240,6 +258,7 @@ class ExpenseCategoryService:
 
         row = ExpenseCategory(
             hotel_id=hotel_id,
+            kind=self.kind,
             name=name,
             icon=icon or IMPORTED_ICON,
             color=color or IMPORTED_COLOR,
@@ -269,9 +288,10 @@ class ExpenseCategoryService:
                     )
                 # Xarajatlardagi nom ham o'zgaradi — BARCHA filiallarda,
                 # aks holda hisobotda toifa ikkiga bo'linib qolardi
+                model = self.model
                 result = await self.session.execute(
-                    update(Expense)
-                    .where(Expense.hotel_id == hotel_id, Expense.category == row.name)
+                    update(model)
+                    .where(model.hotel_id == hotel_id, model.category == row.name)
                     .values(category=name)
                     .execution_options(all_branches=True, synchronize_session=False)
                 )
@@ -337,6 +357,7 @@ class ExpenseCategoryService:
                 select(ExpenseCategory).where(
                     ExpenseCategory.id == category_id,
                     ExpenseCategory.hotel_id == hotel_id,
+                    ExpenseCategory.kind == self.kind,
                 )
             )
         ).scalar_one_or_none()

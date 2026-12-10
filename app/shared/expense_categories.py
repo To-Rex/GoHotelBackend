@@ -46,6 +46,23 @@ DEFAULT_CATEGORIES: tuple[tuple[str, str, str], ...] = (
     (OTHER_NAME, "ellipsis", "gray"),
 )
 
+#: Toifalar ro'yxati turlari: xarajat (`expenses.category`) va kirim
+#: (`incomes.category`). Ikki ro'yxat mustaqil.
+KIND_EXPENSE = "expense"
+KIND_INCOME = "income"
+CATEGORY_KINDS = (KIND_EXPENSE, KIND_INCOME)
+
+#: Standart KIRIM toifalari (Moliya → Kirim-chiqim). Mehmonxona kirim
+#: toifalarini birinchi ochganda yoziladi (expense_category_service).
+DEFAULT_INCOME_CATEGORIES: tuple[tuple[str, str, str], ...] = (
+    ("Kassaga pul kiritish", "banknote", "emerald"),
+    ("Qo'shimcha xizmatlar", "sparkles", "violet"),
+    ("Ijara", "building-2", "indigo"),
+    ("Qarz qaytarildi", "heart-handshake", "teal"),
+    ("Ta'sischi mablag'i", "briefcase-business", "sky"),
+    (OTHER_NAME, "ellipsis", "gray"),
+)
+
 #: Mijoz biladigan belgilar (lucide nomlari). Boshqasi qabul qilinmaydi —
 #: aks holda ekranda bo'sh joy chiqardi.
 ICONS: tuple[str, ...] = (
@@ -106,6 +123,22 @@ EXPENSE_CATEGORIES = sa.table(
     sa.column("created_at", sa.DateTime(timezone=True)),
     sa.column("updated_at", sa.DateTime(timezone=True)),
 )
+
+
+def default_income_rows(hotel_id) -> list[dict]:
+    """Bir mehmonxona uchun standart KIRIM toifalari (id'siz)."""
+    return [
+        {
+            "hotel_id": hotel_id,
+            "kind": KIND_INCOME,
+            "name": name,
+            "icon": icon,
+            "color": color,
+            "sort_order": position,
+            "is_active": True,
+        }
+        for position, (name, icon, color) in enumerate(DEFAULT_INCOME_CATEGORIES)
+    ]
 
 
 def default_rows(hotel_id, start: int = 0) -> list[dict]:

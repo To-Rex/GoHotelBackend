@@ -1846,6 +1846,8 @@ Yozuv shakli:
 
 Expense categories are stored on the expense **by name** (`category`): reports group by that name and old rows keep working. The category list (`/expenses/categories`) is the hotel's pick list — name, icon, color, order, archive. Renaming a category renames it on the hotel's expenses too (all branches); a category that is in use is never deleted, it is archived.
 
+All five category routes take an optional query `kind` (`expense` — default, `income`). Income categories are a separate list used by the cashbook (`/cashbook/incomes`); a name may exist in both lists. The first read of a hotel's income list seeds the defaults.
+
 **GET /expenses/categories**
 
 - Auth: required (anyone who can record expenses; `?hotel_id=` for SUPER_ADMIN)
@@ -2286,6 +2288,44 @@ Expense categories are stored on the expense **by name** (`category`): reports g
 
 - Response 201: JournalEntry object with lines (status: `DRAFT`)
 - Errors: 422 Debits do not equal credits
+
+---
+
+### Cashbook — other income and cash flow (Kirim-chiqim, Kassa pul aylanmasi)
+
+Money received outside booking payments and shop sales is recorded as an **income** (`incomes` table). Outgoing money is the existing expenses (`/expenses`) — the cashbook does not duplicate them. All routes need `finance.view` (admins bypass); deleting needs `expense.delete`.
+
+Link to the cash drawer: a **cash** income (`kind = INCOME`, `payment_method = CASH`) is added to the creator's open shift drawer, exactly like a cash payment — shift endpoints return it as `incomes_cash` (and `incomes` inside each `methods` row); `expected_cash = opening + payments + shop + incomes − expenses`. `income` in the method rows is unchanged (payments + shop). In cash mode a cashier needs an open shift to create an income (`SHIFT_NOT_OPEN`).
+
+**GET /cashbook/incomes**
+- Query: `date_from`, `date_to` (by `income_date`), `skip`, `limit` (default 500, max 1000)
+- Response 200: `[{ id, hotel_id, branch_id, kind, title, category, amount, payment_method, income_date, notes, created_by, created_by_name, created_at }]`, newest first
+
+**POST /cashbook/incomes**
+- Body: `{ kind?: "INCOME" | "OPENING", title?, amount, category?, payment_method: "CASH" | "CARD" | "ONLINE" | "BANK_TRANSFER", income_date?, notes?, branch_id? }`
+- `INCOME`: `title` required, `amount > 0`; `category` is resolved against the hotel's income categories the same way expenses resolve theirs (stored by name); `income_date` defaults to the hotel's local today.
+- `OPENING` ("set balance"): states that **at the start of `income_date`** this payment method actually held `amount` (≥ 0). It is not a money movement and never touches a shift drawer; the cash-flow balance restarts from it.
+- Errors: 422 validation, 403 `SHIFT_NOT_OPEN`
+
+**DELETE /cashbook/incomes/{income_id}** — permission `expense.delete`; 404 when the row belongs to another hotel.
+
+**GET /cashbook/flow**
+- Query: `date_from`, `date_to` (both required; at most 366 days — `INVALID_RANGE`, `RANGE_TOO_LONG`)
+- Scope: the current hotel/branch, per payment method (`CASH`, `CARD`, `ONLINE`, `BANK_TRANSFER`, `OTHER`).
+- Sources and days are the same as the finance summary: booking payments by `payment_date` (negative payments = refunds, an outflow), shop payments by local paid day, incomes by `income_date`, expenses by `expense_date`.
+- Balance: cumulative over all recorded history, or from the latest `OPENING` mark of that method at or before the period start (`anchor_date`). A mark **inside** the period is reported as `adjustment`, so `closing = opening + inflow − outflow + adjustment` always holds. A cashier handing cash over to the admin is not an outflow.
+- Response 200:
+  ```json
+  {
+    "date_from": "2026-12-01", "date_to": "2026-12-10",
+    "methods": [{ "method": "CASH", "opening": 0, "payments": 0, "shop": 0, "other": 700000, "expenses": 420000, "refunds": 0, "inflow": 700000, "outflow": 420000, "adjustment": 0, "closing": 280000, "anchor_date": null }],
+    "days": [{ "date": "2026-12-01", "rows": [{ "method": "CASH", "opening": 0, "inflow": 0, "outflow": 0, "closing": 0 }] }],
+    "sources": { "payments": { "total": 0, "count": 0 }, "shop": {}, "other": {}, "expenses": {}, "refunds": {} },
+    "income_categories": [{ "name": "Ijara", "total": 700000, "count": 1 }],
+    "expense_categories": [{ "name": "Elektr energiyasi", "total": 320000, "count": 1 }]
+  }
+  ```
+  `methods` always contains `CASH`; `days[].rows` lists only methods with a balance or a movement.
 
 ---
 

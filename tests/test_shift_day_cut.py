@@ -81,7 +81,12 @@ class Rows:
         return iter(self.rows)
 
 
-TABLES = {"payments": "payments", "shop_sale_payments": "shop", "expenses": "expenses"}
+TABLES = {
+    "payments": "payments",
+    "shop_sale_payments": "shop",
+    "expenses": "expenses",
+    "incomes": "incomes",
+}
 
 
 class Db:

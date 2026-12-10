@@ -26,10 +26,11 @@ class ExpenseCategory(FullMixin, Base):
 
     __tablename__ = "expense_categories"
     __table_args__ = (
-        # Bir mehmonxonada bir nom — harf kattaligidan qat'i nazar
+        # Bir mehmonxonaning bir ro'yxatida bir nom — harf kattaligidan qat'i nazar
         Index(
-            "ux_expense_categories_hotel_name",
+            "ux_expense_categories_hotel_kind_name",
             "hotel_id",
+            "kind",
             text("lower(name)"),
             unique=True,
         ),
@@ -40,6 +41,12 @@ class ExpenseCategory(FullMixin, Base):
         ForeignKey("hotels.id", ondelete="CASCADE"),
         nullable=False,
         index=True,
+    )
+    #: Ro'yxat turi: "expense" — xarajat toifalari, "income" — kirim
+    #: toifalari (`incomes.category`). Ikki ro'yxat mustaqil: bir nom
+    #: ikkalasida ham bo'lishi mumkin ("Boshqa").
+    kind: Mapped[str] = mapped_column(
+        String(10), nullable=False, default="expense", server_default="expense"
     )
     #: `expenses.category` bilan bir xil uzunlik (50)
     name: Mapped[str] = mapped_column(String(50), nullable=False)

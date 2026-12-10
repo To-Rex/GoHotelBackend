@@ -29,6 +29,7 @@ from app.core.exceptions import (
 )
 from app.infrastructure.auth.password import verify_password
 from app.infrastructure.database.models.expense import Expense
+from app.infrastructure.database.models.income import KIND_INCOME, Income
 from app.infrastructure.database.models.hotel import Hotel
 from app.infrastructure.database.models.payment import Payment
 from app.infrastructure.database.models.shift import ShiftSession
@@ -151,6 +152,8 @@ def _method_rows(values: dict[str, dict[str, Decimal]]) -> list[dict]:
             "payments": float(v["payments"]),
             "shop": float(v["shop"]),
             "expenses": float(v["expenses"]),
+            # Boshqa kirimlar (Moliya → Kirim-chiqim) — tushumdan alohida
+            "incomes": float(v.get("incomes", 0)),
             # Tushum = bron to'lovlari + do'kon savdosi (xarajat alohida)
             "income": float(v["payments"] + v["shop"]),
         }
@@ -322,15 +325,21 @@ def cut_business_day(boundary: datetime) -> date:
 
 
 def _new_method_bucket() -> dict[str, Decimal]:
-    return {"payments": Decimal("0"), "shop": Decimal("0"), "expenses": Decimal("0")}
+    return {
+        "payments": Decimal("0"),
+        "shop": Decimal("0"),
+        "expenses": Decimal("0"),
+        # Boshqa kirimlar (incomes) — naqd qismi kassaga qo'shiladi
+        "incomes": Decimal("0"),
+    }
 
 
 def _cash_net(methods: dict[str, dict[str, Decimal]]) -> Decimal:
-    """Naqd pulning sof harakati: tushum (to'lov + do'kon) − xarajat."""
+    """Naqd pulning sof harakati: tushum (to'lov + do'kon) + boshqa kirim − xarajat."""
     cash = methods.get("CASH")
     if not cash:
         return Decimal("0")
-    return cash["payments"] + cash["shop"] - cash["expenses"]
+    return cash["payments"] + cash["shop"] + cash["incomes"] - cash["expenses"]
 
 
 def plan_cuts(
@@ -342,11 +351,12 @@ def plan_cuts(
     """Har bir kesim uchun: shu kesimgacha topshirilsa nima bo'ladi.
 
     `rows` — sessiya oynasidagi pul harakatlari: (tur, usul, summa, vaqt),
-    tur — "payments" | "shop" | "expenses". Hisob bazasiz, sof funksiya.
+    tur — "payments" | "shop" | "expenses" | "incomes". Hisob bazasiz, sof
+    funksiya.
 
     Har kesim uchun:
       expected — kesim momentida kassada bo'lishi kerak bo'lgan pul
-                 (boshlang'ich + kesimgacha naqd tushum − naqd xarajat);
+                 (boshlang'ich + kesimgacha naqd tushum va kirim − naqd xarajat);
       carried  — kassada QOLADIGAN qism. Kesimdan keyin naqd xarajat
                  tushumdan ko'p bo'lsa, u o'sha kunlarning pulidan
                  to'langan — bu pul jismonan kassada yo'q, uni topshirib
@@ -401,6 +411,7 @@ def plan_cuts(
                 "payments_cash": cash["payments"],
                 "shop_cash": cash["shop"],
                 "expenses_cash": cash["expenses"],
+                "incomes_cash": cash["incomes"],
                 "expected_cash": expected,
                 "after_cash": after_net,
                 "carried_cash": carried,
@@ -670,8 +681,8 @@ class ShiftService:
     async def cash_breakdown(self, s: ShiftSession) -> dict:
         """Sessiya kassasi tarkibi + to'lov usullari bo'yicha tushum.
 
-        Naqd qism — kassa balansi: boshlang'ich + naqd tushumlar − naqd
-        chiqimlar. Faqat SESSIYA EGASI bajargan amallar hisoblanadi
+        Naqd qism — kassa balansi: boshlang'ich + naqd tushumlar + naqd
+        boshqa kirimlar − naqd chiqimlar. Faqat SESSIYA EGASI bajargan amallar hisoblanadi
         (created_by) — har kim o'z pullariga javob beradi.
 
         `methods` — shu sessiya oynasida qabul qilingan to'lovlar USUL
@@ -689,11 +700,7 @@ class ShiftService:
             key = _method_key(method)
             row = methods.get(key)
             if row is None:
-                row = {
-                    "payments": Decimal("0"),
-                    "shop": Decimal("0"),
-                    "expenses": Decimal("0"),
-                }
+                row = _new_method_bucket()
                 methods[key] = row
             return row
 
@@ -750,15 +757,34 @@ class ShiftService:
         for method, total in exp.all():
             bucket(method)["expenses"] += _dec(total)
 
-        zero = {"payments": Decimal("0"), "shop": Decimal("0"), "expenses": Decimal("0")}
-        cash = methods.get("CASH", zero)
+        # Boshqa kirimlar (Moliya → Kirim-chiqim) — kassaga faqat NAQD qismi
+        # qo'shiladi. "Qoldiqni belgilash" yozuvlari pul harakati emas.
+        inc = await self.session.execute(
+            select(
+                Income.payment_method,
+                func.coalesce(func.sum(Income.amount), 0),
+            )
+            .where(
+                Income.hotel_id == s.hotel_id,
+                Income.created_by == s.user_id,
+                Income.kind == KIND_INCOME,
+                Income.created_at >= start,
+                Income.created_at <= end,
+            )
+            .group_by(Income.payment_method)
+        )
+        for method, total in inc.all():
+            bucket(method)["incomes"] += _dec(total)
+
+        cash = methods.get("CASH") or _new_method_bucket()
         opening = _dec(s.opening_cash)
         return {
             "opening_cash": opening,
             "payments_cash": cash["payments"],
             "shop_cash": cash["shop"],
             "expenses_cash": cash["expenses"],
-            "expected_cash": opening + cash["payments"] + cash["shop"] - cash["expenses"],
+            "incomes_cash": cash["incomes"],
+            "expected_cash": opening + _cash_net(methods),
             "methods": _method_rows(methods),
             "non_cash_income": float(
                 sum(
@@ -772,7 +798,7 @@ class ShiftService:
     async def methods_for_sessions(
         self, sessions: list[ShiftSession]
     ) -> dict[UUID, list[dict]]:
-        """Bir necha sessiya uchun to'lov usullari tarkibi — 3 so'rovda.
+        """Bir necha sessiya uchun to'lov usullari tarkibi — 4 so'rovda.
 
         Tarix sahifasi yuzlab sessiyani ko'rsatadi; har biri uchun alohida
         guruhlash so'rovi yuborilsa yuzlab marta baza chaqirilardi. Qatorlar
@@ -803,11 +829,7 @@ class ShiftService:
                     key = _method_key(method)
                     row = session_methods.get(key)
                     if row is None:
-                        row = {
-                            "payments": Decimal("0"),
-                            "shop": Decimal("0"),
-                            "expenses": Decimal("0"),
-                        }
+                        row = _new_method_bucket()
                         session_methods[key] = row
                     return row
             return None
@@ -867,6 +889,25 @@ class ShiftService:
             if row is not None:
                 row["expenses"] += _dec(amount)
 
+        inc = await self.session.execute(
+            select(
+                Income.created_by,
+                Income.payment_method,
+                Income.amount,
+                Income.created_at,
+            ).where(
+                Income.hotel_id == hotel_id,
+                Income.created_by.in_(user_ids),
+                Income.kind == KIND_INCOME,
+                Income.created_at >= window_start,
+                Income.created_at <= window_end,
+            )
+        )
+        for user_id, method, amount, at in inc.all():
+            row = bucket(user_id, at, method)
+            if row is not None:
+                row["incomes"] += _dec(amount)
+
         for session_id, values in collected.items():
             result[session_id] = _method_rows(values)
         return result
@@ -918,6 +959,17 @@ class ShiftService:
             )
         )
         rows.extend(("expenses", method, amount, at) for method, amount, at in exp.all())
+
+        inc = await self.session.execute(
+            select(Income.payment_method, Income.amount, Income.created_at).where(
+                Income.hotel_id == s.hotel_id,
+                Income.created_by == s.user_id,
+                Income.kind == KIND_INCOME,
+                Income.created_at >= start,
+                Income.created_at <= end,
+            )
+        )
+        rows.extend(("incomes", method, amount, at) for method, amount, at in inc.all())
         return rows
 
     async def cut_plans(self, s: ShiftSession, day_close: str | None, now: datetime) -> list[dict]:
@@ -943,6 +995,7 @@ class ShiftService:
             "payments_cash": float(plan["payments_cash"]),
             "shop_cash": float(plan["shop_cash"]),
             "expenses_cash": float(plan["expenses_cash"]),
+            "incomes_cash": float(plan["incomes_cash"]),
             "expected_cash": float(plan["expected_cash"]),
             "after_cash": float(plan["after_cash"]),
             "carried_cash": float(plan["carried_cash"]),

@@ -77,6 +77,8 @@ class Db:
             return Rows(self.payments)
         if "FROM expenses" in sql:
             return Rows(self.expenses)
+        if "FROM incomes" in sql:
+            return Rows([])
         if "FROM shift_sessions" in sql:
             return Rows(self.sessions)
         if "FROM users" in sql:
