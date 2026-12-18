@@ -8,6 +8,7 @@ from app.application.services.configurator_access import (
     CONFIGURATOR_TYPE,
     effective_user_type,
 )
+from app.application.services import presence_service
 from app.application.services.work_hours_access import assert_within_work_hours
 from app.core.database import get_db
 from app.infrastructure.auth.jwt import decode_token
@@ -30,6 +31,8 @@ LOCK_EXEMPT_PREFIXES = (
     # jadvaliga yozadi (yoki umuman yozmaydi).
     "/api/v1/emehmon/gate/",
     "/api/v1/fiscal/relay",
+    # Faollik signali faqat o'z jadvaliga yozadi — filial navbatini band qilmasin
+    "/api/v1/presence/",
 )
 
 
@@ -171,6 +174,11 @@ async def get_current_user(
     await assert_within_work_hours(
         session, current_user, request.scope.get("path") or request.url.path
     )
+
+    # Mobil ilova alohida faollik signali yubormaydi — uning har so'rovi
+    # signal (veb-panel o'zi yuboradi: POST /presence/ping). presence_service
+    if (request.headers.get("user-agent") or "").startswith("Dart/"):
+        presence_service.touch_later(current_user)
 
     return current_user
 

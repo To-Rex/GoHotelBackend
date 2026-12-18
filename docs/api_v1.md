@@ -1981,6 +1981,18 @@ All five category routes take an optional query `kind` (`expense` — default, `
 
 With `work=true` every item also has `worked_minutes` and `session_count` — the part of the employee's shift sessions that falls inside the period (local day bounds; a session over midnight is split, an open session counts up to now; 0 when the hotel does not run shifts) — and `other_income` / `other_income_count` (cashbook incomes by `Income.created_by`, `income_date`; not part of `revenue`). `total` gets `worked_minutes` and `other_income`. Employees with only a session or an income are listed too. Without the flag the response is unchanged.
 
+Online / offline (also `work=true`): `online_minutes` — the part of the shift time during which the employee was active in the app, `offline_minutes` — the rest of the shift time. Only shift time **after the employee's first activity signal** is split (there is no history before it, so it is never reported as offline): `worked_minutes - online_minutes - offline_minutes` is the untracked part. `presence_minutes` — all online time in the period, shifts or not; `last_seen_at` (ISO, null if never seen) and `online_now` — the current state. `total` gets `online_minutes` and `offline_minutes`. Employees who were only online are listed too.
+
+"Online" = an activity signal within the last 5 minutes. Signals: the web panel calls `POST /presence/ping` while the user is using the mouse / keyboard / touch screen; any authenticated request of the mobile app (`User-Agent: Dart/…`) counts as a signal. Signals at most 5 minutes apart form one online interval (`user_presence` row), which lasts until 5 minutes after its last signal.
+
+---
+
+**POST /presence/ping**
+
+- Auth: required
+- Description: Activity signal of the signed-in employee — call it when the user interacts with the app, at most once a minute (more frequent calls are ignored server-side, 30 s per user). Recorded for hotel staff only (ADMIN / EMPLOYEE); SUPER_ADMIN and configurators are ignored. Does not take the branch write lock.
+- Response 204
+
 ---
 
 **GET /finance/payments/stats**

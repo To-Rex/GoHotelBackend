@@ -5,6 +5,7 @@ from app.presentation.api.v1 import (
     auth,
     cashbook,
     client_errors,
+    presence,
     exports,
     hotels,
     branches,
@@ -62,6 +63,7 @@ api_router.include_router(files.router, prefix="/files", tags=["Files"])
 api_router.include_router(client_errors.router, prefix="/client-errors", tags=["Client Errors"])
 api_router.include_router(exports.router, prefix="/exports", tags=["Exports"])
 api_router.include_router(cashbook.router, prefix="/cashbook", tags=["Cashbook"])
+api_router.include_router(presence.router, prefix="/presence", tags=["Presence"])
 api_router.include_router(apps.router, prefix="/apps", tags=["App Store"])
 api_router.include_router(notifications.router, prefix="/notifications", tags=["Notifications"])
 api_router.include_router(amenities.router, prefix="/amenities", tags=["Amenities"])

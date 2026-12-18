@@ -27,10 +27,12 @@ from uuid import UUID
 from sqlalchemy import case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.application.services import presence_service
 from app.infrastructure.database.models.expense import Expense
 from app.infrastructure.database.models.income import KIND_INCOME, Income
 from app.infrastructure.database.models.invoice import Invoice
 from app.infrastructure.database.models.payment import Payment
+from app.infrastructure.database.models.presence import UserPresence
 from app.infrastructure.database.models.shift import ShiftSession
 from app.infrastructure.database.models.shop import ShopSale, ShopSalePayment
 from app.infrastructure.database.models.user import User
@@ -70,6 +72,23 @@ def _num(value) -> float:
     return float(value or 0)
 
 
+def clip(
+    started: datetime,
+    ended: datetime | None,
+    lo: datetime | None,
+    hi: datetime | None,
+    now: datetime,
+) -> tuple[datetime, datetime]:
+    """Oraliqning `[lo, hi)` davrga tushgan qismi: (boshi, oxiri).
+
+    Ochiq oraliq (`ended` yo'q) hozirgacha; chegara berilmasa o'sha
+    tomondan kesilmaydi. Davrdan tashqarida bo'lsa oxiri boshidan oldin.
+    """
+    start = max(started, lo) if lo else started
+    end = min(ended or now, hi) if hi else (ended or now)
+    return start, end
+
+
 def overlap_seconds(
     started: datetime,
     ended: datetime | None,
@@ -77,13 +96,9 @@ def overlap_seconds(
     hi: datetime | None,
     now: datetime,
 ) -> float:
-    """Smena sessiyasining `[lo, hi)` davrga tushgan qismi (soniyada).
-
-    Ochiq sessiya (`ended` yo'q) hozirgacha sanaladi; chegara berilmasa
-    o'sha tomondan kesilmaydi. Davrdan tashqarida bo'lsa — 0.
-    """
-    start = max(started, lo) if lo else started
-    end = min(ended or now, hi) if hi else (ended or now)
+    """Smena sessiyasining `[lo, hi)` davrga tushgan qismi (soniyada);
+    davrdan tashqarida bo'lsa — 0."""
+    start, end = clip(started, ended, lo, hi, now)
     return max(0.0, (end - start).total_seconds())
 
 
@@ -162,6 +177,15 @@ class FinanceSummaryService:
         tushgan qismi) va boshqa kirimlari (`other_income` — Kirim-chiqim,
         `Income.created_by`). Faqat smenasi yoki kirimi bor xodim ham
         ro'yxatga kiradi. Standart javob o'zgarmaydi (mobil ilova).
+
+        Online/offline (ham `work=True`): `online_minutes` — smena vaqtining
+        xodim dasturda faol bo'lgan qismi, `offline_minutes` — qolgani.
+        Faqat xodimning BIRINCHI faollik signalidan keyingi smena vaqti
+        ajratiladi (undan oldingi tarix yo'q — "offline" deb ko'rsatilmaydi):
+        `worked - online - offline` = hisobga olinmagan vaqt.
+        `presence_minutes` — davrdagi jami online (smenasiz ham),
+        `last_seen_at` / `online_now` — hozirgi holat. Faqat online bo'lgan
+        xodim ham ro'yxatga kiradi. Ta'rif: presence_service.
         """
         rows: dict = {}
 
@@ -295,12 +319,15 @@ class FinanceSummaryService:
                     or_(ShiftSession.ended_at.is_(None), ShiftSession.ended_at > shop_from)
                 )
             seconds: dict = {}
+            shifts: dict = {}
             for user_id, started, ended in (await self.session.execute(ses)).all():
-                worked = overlap_seconds(started, ended, shop_from, shop_to, now)
+                start, end = clip(started, ended, shop_from, shop_to, now)
+                worked = (end - start).total_seconds()
                 if worked <= 0:
                     continue
                 row(user_id)["session_count"] += 1
                 seconds[user_id] = seconds.get(user_id, 0.0) + worked
+                shifts.setdefault(user_id, []).append((start, end))
             for user_id, total in seconds.items():
                 rows[user_id]["worked_minutes"] = round(total / 60)
 
@@ -323,6 +350,55 @@ class FinanceSummaryService:
                 r = row(user_id)
                 r["other_income"] += _num(total)
                 r["other_income_count"] += int(count or 0)
+
+            # Online oraliqlar: har biri oxirgi signaldan keyin yana IDLE
+            # davom etadi (hozirdan nariga emas), keyin davrga kesiladi
+            idle = presence_service.IDLE
+            pres = select(
+                UserPresence.user_id, UserPresence.started_at, UserPresence.last_seen_at
+            )
+            # Xodimning birinchi va oxirgi signali (davrdan qat'i nazar)
+            # shortcut: mehmonxonaning barcha qatorlarini guruhlaydi; jadval
+            # millionlab qatorga yetsa xodim bo'yicha yig'ma jadval kerak
+            seen = select(
+                UserPresence.user_id,
+                func.min(UserPresence.started_at),
+                func.max(UserPresence.last_seen_at),
+            )
+            if hotel_id is not None:
+                pres = pres.where(UserPresence.hotel_id == hotel_id)
+                seen = seen.where(UserPresence.hotel_id == hotel_id)
+            if shop_to:
+                pres = pres.where(UserPresence.started_at < shop_to)
+            if shop_from:
+                pres = pres.where(UserPresence.last_seen_at > shop_from - idle)
+            online: dict = {}
+            for user_id, started, last in (await self.session.execute(pres)).all():
+                start, end = clip(started, min(last + idle, now), shop_from, shop_to, now)
+                if end > start:
+                    row(user_id)
+                    online.setdefault(user_id, []).append((start, end))
+            known = {
+                user_id: (first, last)
+                for user_id, first, last in (
+                    await self.session.execute(seen.group_by(UserPresence.user_id))
+                ).all()
+            }
+            for user_id, r in rows.items():
+                first, last = known.get(user_id, (None, None))
+                merged = presence_service.merge(online.get(user_id, ()))
+                online_s = tracked_s = 0.0
+                for start, end in shifts.get(user_id, ()):
+                    online_s += presence_service.overlap(start, end, merged)
+                    if first is not None:
+                        tracked_s += max(0.0, (end - max(start, first)).total_seconds())
+                r["online_minutes"] = round(online_s / 60)
+                r["offline_minutes"] = max(0, round(tracked_s / 60) - r["online_minutes"])
+                r["presence_minutes"] = round(
+                    sum((end - start).total_seconds() for start, end in merged) / 60
+                )
+                r["last_seen_at"] = last.isoformat() if last else None
+                r["online_now"] = bool(last and now - last <= idle)
 
         ids = [uid for uid in rows if uid is not None]
         people: dict = {}
@@ -371,6 +447,8 @@ class FinanceSummaryService:
         if work:
             total["worked_minutes"] = sum(i["worked_minutes"] for i in items)
             total["other_income"] = sum(i["other_income"] for i in items)
+            total["online_minutes"] = sum(i["online_minutes"] for i in items)
+            total["offline_minutes"] = sum(i["offline_minutes"] for i in items)
         return {"items": items, "total": total}
 
     # ------------------------------------------------- kunlik qatorlar --

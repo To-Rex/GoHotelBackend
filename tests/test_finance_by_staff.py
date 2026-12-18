@@ -38,9 +38,11 @@ class Rows:
 
 
 class StaffSession:
-    def __init__(self, payments=(), shop=(), expenses=(), users=(), sessions=(), incomes=()):
+    def __init__(
+        self, payments=(), shop=(), expenses=(), users=(), sessions=(), incomes=(), presence=()
+    ):
         self.payments, self.shop, self.expenses, self.users = payments, shop, expenses, users
-        self.sessions, self.incomes = sessions, incomes
+        self.sessions, self.incomes, self.presence = sessions, incomes, presence
         self.sql = []
 
     async def execute(self, stmt):
@@ -64,6 +66,15 @@ class StaffSession:
             return Rows(list(self.sessions))
         if "FROM incomes" in sql:
             return Rows(list(self.incomes))
+        if "FROM user_presence" in sql:
+            if "min(user_presence.started_at)" not in sql:
+                return Rows(list(self.presence))
+            # Xodimning birinchi va oxirgi signali
+            known: dict = {}
+            for user_id, started, last in self.presence:
+                first, latest = known.get(user_id, (started, last))
+                known[user_id] = (min(first, started), max(latest, last))
+            return Rows([(user_id, *span) for user_id, span in known.items()])
         if "FROM users" in sql:
             return Rows(list(self.users))
         raise AssertionError(sql)
@@ -250,7 +261,10 @@ def test_default_response_is_unchanged_without_work():
     out = build(session)
     assert "worked_minutes" not in out["items"][0] and "other_income" not in out["items"][0]
     assert "worked_minutes" not in out["total"]
-    assert not any("shift_sessions" in sql or "FROM incomes" in sql for sql in session.sql)
+    assert not any(
+        "shift_sessions" in sql or "FROM incomes" in sql or "user_presence" in sql
+        for sql in session.sql
+    )
     # Endpoint: `work=true` xizmatga uzatiladi
     admin = {"user_type": "ADMIN", "hotel_id": HOTEL}
     out = asyncio.run(finance_api.finance_by_staff(
@@ -258,3 +272,62 @@ def test_default_response_is_unchanged_without_work():
         session=session, current_user=admin,
     ))
     assert out["items"][0]["worked_minutes"] == 60 and out["total"]["other_income"] == 5
+
+
+M = timedelta(minutes=1)
+
+
+def test_work_splits_shift_time_into_online_and_offline():
+    """Foydalanuvchi misoli: 8 soat ishladi — online 6 soat, offline 2 soat."""
+    session = StaffSession(
+        sessions=[(DILNOZA, LO + 8 * H, LO + 16 * H), (AZIZ, LO + 8 * H, LO + 16 * H)],
+        presence=[
+            # Oxirgi harakatdan keyin yana 5 daqiqa online: 08:00–13:55 → 6 soat
+            (DILNOZA, LO + 8 * H, LO + 14 * H - 5 * M),
+            # Ikki qurilma bir vaqtda — ikki marta sanalmaydi
+            (DILNOZA, LO + 9 * H, LO + 10 * H),
+            # Smenadan tashqaridagi online smena vaqtiga qo'shilmaydi
+            (DILNOZA, LO + 20 * H, LO + 21 * H - 5 * M),
+            # Aziz dasturga birinchi marta 10:00 da kirdi: 08:00–10:00 hisobsiz
+            (AZIZ, LO + 10 * H, LO + 12 * H - 5 * M),
+            # Smenasiz xodim ham ro'yxatga kiradi (faqat online vaqti bilan)
+            (GONE, LO + 3 * H, LO + 4 * H - 5 * M),
+        ],
+        users=[
+            (DILNOZA, "Dilnoza", "Rahimova", "EMPLOYEE", "ACTIVE"),
+            (AZIZ, "Aziz", "Karimov", "EMPLOYEE", "ACTIVE"),
+            (GONE, "Sobiq", "Xodim", "EMPLOYEE", "ACTIVE"),
+        ],
+    )
+    out = build(session, work=True)
+    by_name = {i["name"]: i for i in out["items"]}
+
+    dilnoza = by_name["Dilnoza Rahimova"]
+    assert (dilnoza["worked_minutes"], dilnoza["online_minutes"], dilnoza["offline_minutes"]) == (480, 360, 120)
+    assert dilnoza["presence_minutes"] == 420  # smenadan tashqaridagi 1 soat bilan
+    assert dilnoza["last_seen_at"] == (LO + 21 * H - 5 * M).isoformat()
+    assert dilnoza["online_now"] is False
+
+    aziz = by_name["Aziz Karimov"]
+    # 6 soati kuzatilgan: 2 soat online, 4 soat offline; 2 soati — hisobsiz
+    assert (aziz["worked_minutes"], aziz["online_minutes"], aziz["offline_minutes"]) == (480, 120, 240)
+
+    idle = by_name["Sobiq Xodim"]
+    assert (idle["worked_minutes"], idle["online_minutes"], idle["offline_minutes"]) == (0, 0, 0)
+    assert idle["presence_minutes"] == 60 and idle["revenue"] == 0
+
+    assert (out["total"]["online_minutes"], out["total"]["offline_minutes"]) == (480, 360)
+    pres = next(sql for sql in session.sql if "FROM user_presence" in sql and "min(" not in sql)
+    assert "user_presence.hotel_id" in pres and "user_presence.started_at <" in pres
+    assert "user_presence.last_seen_at >" in pres
+
+
+def test_shift_time_without_any_signal_is_not_called_offline():
+    """Imkoniyat yoqilgunga qadar ishlangan smena: online ham, offline ham 0."""
+    session = StaffSession(
+        sessions=[(DILNOZA, LO + 8 * H, LO + 16 * H)],
+        users=[(DILNOZA, "Dilnoza", "Rahimova", "EMPLOYEE", "ACTIVE")],
+    )
+    item = build(session, work=True)["items"][0]
+    assert (item["worked_minutes"], item["online_minutes"], item["offline_minutes"]) == (480, 0, 0)
+    assert item["last_seen_at"] is None and item["online_now"] is False
