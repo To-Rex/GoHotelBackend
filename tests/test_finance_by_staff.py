@@ -8,7 +8,7 @@ xodimlar bo'yicha tushum yig'indisi jami tushumga teng.
 """
 import asyncio
 import uuid
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 
 import pytest
@@ -16,9 +16,11 @@ import pytest
 from app.application.services.finance_summary_service import (
     FinanceSummaryService,
     can_view_staff_report,
+    overlap_seconds,
 )
 from app.core.exceptions import ForbiddenException, ValidationException
 from app.presentation.api.v1 import finance as finance_api
+from app.shared.utils import local_day_bounds
 
 HOTEL = uuid.uuid4()
 DILNOZA = uuid.uuid4()
@@ -36,8 +38,9 @@ class Rows:
 
 
 class StaffSession:
-    def __init__(self, payments=(), shop=(), expenses=(), users=()):
+    def __init__(self, payments=(), shop=(), expenses=(), users=(), sessions=(), incomes=()):
         self.payments, self.shop, self.expenses, self.users = payments, shop, expenses, users
+        self.sessions, self.incomes = sessions, incomes
         self.sql = []
 
     async def execute(self, stmt):
@@ -57,6 +60,10 @@ class StaffSession:
                     counts[user_id] = counts.get(user_id, 0) + int(count)
                 return Rows(list(counts.items()))
             return Rows(list(self.expenses))
+        if "FROM shift_sessions" in sql:
+            return Rows(list(self.sessions))
+        if "FROM incomes" in sql:
+            return Rows(list(self.incomes))
         if "FROM users" in sql:
             return Rows(list(self.users))
         raise AssertionError(sql)
@@ -65,7 +72,8 @@ class StaffSession:
 def build(session, **kw):
     return asyncio.run(
         FinanceSummaryService(session).by_staff(
-            HOTEL, date_from=kw.get("date_from", date(2026, 10, 1)), date_to=kw.get("date_to", date(2026, 10, 7))
+            HOTEL, date_from=kw.get("date_from", date(2026, 10, 1)), date_to=kw.get("date_to", date(2026, 10, 7)),
+            work=kw.get("work", False),
         )
     )
 
@@ -159,21 +167,94 @@ def test_endpoint_guards():
     reception = {"user_type": "EMPLOYEE", "hotel_id": HOTEL, "permissions": ["reservation.create"]}
     with pytest.raises(ForbiddenException) as err:
         asyncio.run(finance_api.finance_by_staff(
-            date_from=None, date_to=None, hotel_id=None, session=StaffSession(), current_user=reception,
+            date_from=None, date_to=None, work=False, hotel_id=None, session=StaffSession(), current_user=reception,
         ))
     assert err.value.error_code == "STAFF_REPORT_FORBIDDEN"
 
     admin = {"user_type": "ADMIN", "hotel_id": HOTEL}
     with pytest.raises(ValidationException):
         asyncio.run(finance_api.finance_by_staff(
-            date_from=date(2026, 10, 5), date_to=date(2026, 10, 1), hotel_id=None,
+            date_from=date(2026, 10, 5), date_to=date(2026, 10, 1), work=False, hotel_id=None,
             session=StaffSession(), current_user=admin,
         ))
     manager = {"user_type": "EMPLOYEE", "hotel_id": HOTEL, "permissions": ["shift.force_close"]}
     out = asyncio.run(finance_api.finance_by_staff(
-        date_from=date(2026, 10, 1), date_to=date(2026, 10, 1), hotel_id=None,
+        date_from=date(2026, 10, 1), date_to=date(2026, 10, 1), work=False, hotel_id=None,
         session=StaffSession(payments=[(DILNOZA, "CASH", Decimal("10"), 1, Decimal("0"))],
                              users=[(DILNOZA, "Dilnoza", "R", "EMPLOYEE", "ACTIVE")]),
         current_user=manager,
     ))
     assert out["items"][0]["revenue"] == 10
+
+
+# ------------------------------------------ ish vaqti va boshqa kirimlar --
+
+LO, HI = local_day_bounds(date(2026, 10, 1), date(2026, 10, 7))
+H = timedelta(hours=1)
+
+
+def test_overlap_is_clipped_to_the_period():
+    now = HI + 30 * H
+    # Davr boshlanishidan oldin boshlangan smena — faqat davrga tushgan qismi
+    assert overlap_seconds(LO - 4 * H, LO + 8 * H, LO, HI, now) == 8 * 3600
+    # Ochiq sessiya: davr tugagan bo'lsa — davr oxirigacha, aks holda hozirgacha
+    assert overlap_seconds(HI - 4 * H, None, LO, HI, now) == 4 * 3600
+    assert overlap_seconds(HI - 4 * H, None, LO, HI, HI - 3 * H) == 3600
+    # Davrdan tashqarida — 0; chegarasiz davr ("Barcha davr") — to'liq
+    assert overlap_seconds(HI + H, HI + 2 * H, LO, HI, now) == 0
+    assert overlap_seconds(LO - 4 * H, LO + 8 * H, None, None, now) == 12 * 3600
+
+
+def test_work_adds_hours_and_other_income():
+    session = StaffSession(
+        payments=[(DILNOZA, "CASH", Decimal("1000000"), 4, Decimal("0"))],
+        sessions=[
+            (DILNOZA, LO - 4 * H, LO + 8 * H),  # tungi smena: davrga 8 soati tushadi
+            (DILNOZA, LO + 30 * H, LO + 38 * H + timedelta(minutes=30)),
+            (AZIZ, HI - 4 * H, None),  # yopilmagan — davr oxirigacha 4 soat
+            (GONE, HI, HI + 8 * H),  # davrdan keyin — hisobga kirmaydi
+        ],
+        # (created_by, summa, soni)
+        incomes=[(DILNOZA, Decimal("200000"), 2)],
+        users=[
+            (DILNOZA, "Dilnoza", "Rahimova", "EMPLOYEE", "ACTIVE"),
+            (AZIZ, "Aziz", "Karimov", "EMPLOYEE", "ACTIVE"),
+        ],
+    )
+    out = build(session, work=True)
+    first, second = out["items"]
+    assert (first["worked_minutes"], first["session_count"]) == (16 * 60 + 30, 2)
+    assert (first["other_income"], first["other_income_count"]) == (200000, 2)
+    # Tushum ta'rifi o'zgarmagan: boshqa kirim alohida turadi
+    assert first["revenue"] == 1000000
+    # Pul qabul qilmagan, lekin ishlagan xodim ham ro'yxatda
+    assert second["name"] == "Aziz Karimov" and second["revenue"] == 0
+    assert (second["worked_minutes"], second["session_count"], second["other_income"]) == (240, 1, 0)
+    assert out["total"]["worked_minutes"] == 16 * 60 + 30 + 240 and out["total"]["other_income"] == 200000
+
+    ses = next(sql for sql in session.sql if "FROM shift_sessions" in sql)
+    assert "shift_sessions.hotel_id" in ses and "shift_sessions.started_at <" in ses
+    assert "shift_sessions.ended_at IS NULL OR shift_sessions.ended_at >" in ses
+    inc = next(sql for sql in session.sql if "FROM incomes" in sql)
+    # Faqat haqiqiy kirimlar ("qoldiqni belgilash" emas), kirim sanasi bo'yicha
+    assert "incomes.kind" in inc and "incomes.income_date >=" in inc and "incomes.hotel_id" in inc
+
+
+def test_default_response_is_unchanged_without_work():
+    session = StaffSession(
+        payments=[(DILNOZA, "CASH", Decimal("100"), 1, Decimal("0"))],
+        sessions=[(DILNOZA, LO, LO + H)],
+        incomes=[(DILNOZA, Decimal("5"), 1)],
+        users=[(DILNOZA, "Dilnoza", "Rahimova", "EMPLOYEE", "ACTIVE")],
+    )
+    out = build(session)
+    assert "worked_minutes" not in out["items"][0] and "other_income" not in out["items"][0]
+    assert "worked_minutes" not in out["total"]
+    assert not any("shift_sessions" in sql or "FROM incomes" in sql for sql in session.sql)
+    # Endpoint: `work=true` xizmatga uzatiladi
+    admin = {"user_type": "ADMIN", "hotel_id": HOTEL}
+    out = asyncio.run(finance_api.finance_by_staff(
+        date_from=date(2026, 10, 1), date_to=date(2026, 10, 7), work=True, hotel_id=None,
+        session=session, current_user=admin,
+    ))
+    assert out["items"][0]["worked_minutes"] == 60 and out["total"]["other_income"] == 5

@@ -165,6 +165,7 @@ async def finance_daily(
 async def finance_by_staff(
     date_from: date | None = Query(default=None),
     date_to: date | None = Query(default=None),
+    work: bool = Query(default=False),
     hotel_id: UUID | None = Query(default=None),
     session: AsyncSession = Depends(get_db),
     current_user: dict = Depends(get_current_user),
@@ -172,6 +173,8 @@ async def finance_by_staff(
     """Davr tushumi xodimlar kesimida: kim qancha bron to'lovi va do'kon
     savdosi olgan, qancha qaytargan va xarajat qilgan. Yig'indisi
     `/finance/summary` dagi jami tushumga teng (bir xil sana ta'rifi).
+    `work=true` — qo'shimcha: ishlagan vaqti (smena sessiyalari) va boshqa
+    kirimlari (Kirim-chiqim).
 
     Faqat admin yoki moliya/kassa nazorati huquqi borlar
     (`STAFF_REPORT_CODES`) — boshqa xodimlarning pulini ochib beradi."""
@@ -194,7 +197,7 @@ async def finance_by_staff(
     else:
         h_id = _get_hotel_id(current_user)
     return await FinanceSummaryService(session).by_staff(
-        h_id, date_from=date_from, date_to=date_to
+        h_id, date_from=date_from, date_to=date_to, work=work
     )
 
 

@@ -1962,7 +1962,7 @@ All five category routes take an optional query `kind` (`expense` — default, `
 **GET /finance/by-staff**
 
 - Auth: ADMIN / SUPER_ADMIN or any of `finance.view`, `shift.force_close`, `report.view` (403 `STAFF_REPORT_FORBIDDEN`); `?hotel_id=` for SUPER_ADMIN
-- Query: `?date_from=2026-10-01&date_to=2026-10-07` (optional; 422 `INVALID_RANGE` if from > to)
+- Query: `?date_from=2026-10-01&date_to=2026-10-07` (optional; 422 `INVALID_RANGE` if from > to); `work=true` — see below
 - Description: Revenue of the period split by the employee who took the money — booking payments (`Payment.created_by`, by `payment_date`, refunds are negative), shop payments (`ShopSalePayment.created_by` — the employee who took the money, partial payments included, by the payment's `paid_at`; split payments go to each part's method) and expenses (`Expense.created_by`, by `expense_date`). Same day definitions as `/finance/summary`, so the sum of `revenue` equals summary `income + shop_revenue`. Sorted by revenue, then expense. An employee with only expenses is listed too.
 - Response 200:
 
@@ -1978,6 +1978,8 @@ All five category routes take an optional query `kind` (`expense` — default, `
   "total": {"revenue": 2230000.0, "income": 2200000.0, "shop": 30000.0, "refunds": 0.0, "expense": 0.0, "payment_count": 7}
 }
 ```
+
+With `work=true` every item also has `worked_minutes` and `session_count` — the part of the employee's shift sessions that falls inside the period (local day bounds; a session over midnight is split, an open session counts up to now; 0 when the hotel does not run shifts) — and `other_income` / `other_income_count` (cashbook incomes by `Income.created_by`, `income_date`; not part of `revenue`). `total` gets `worked_minutes` and `other_income`. Employees with only a session or an income are listed too. Without the flag the response is unchanged.
 
 ---
 

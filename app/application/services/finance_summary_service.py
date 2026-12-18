@@ -21,15 +21,17 @@ o'zgarmasligi kerak, faqat qayerda hisoblangani o'zgardi.
 """
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from uuid import UUID
 
-from sqlalchemy import case, func, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.infrastructure.database.models.expense import Expense
+from app.infrastructure.database.models.income import KIND_INCOME, Income
 from app.infrastructure.database.models.invoice import Invoice
 from app.infrastructure.database.models.payment import Payment
+from app.infrastructure.database.models.shift import ShiftSession
 from app.infrastructure.database.models.shop import ShopSale, ShopSalePayment
 from app.infrastructure.database.models.user import User
 from app.shared.utils import local_date_of, local_day_bounds
@@ -66,6 +68,23 @@ def can_view_staff_report(current_user: dict) -> bool:
 def _num(value) -> float:
     """`Decimal | None` ni floatga keltiradi."""
     return float(value or 0)
+
+
+def overlap_seconds(
+    started: datetime,
+    ended: datetime | None,
+    lo: datetime | None,
+    hi: datetime | None,
+    now: datetime,
+) -> float:
+    """Smena sessiyasining `[lo, hi)` davrga tushgan qismi (soniyada).
+
+    Ochiq sessiya (`ended` yo'q) hozirgacha sanaladi; chegara berilmasa
+    o'sha tomondan kesilmaydi. Davrdan tashqarida bo'lsa — 0.
+    """
+    start = max(started, lo) if lo else started
+    end = min(ended or now, hi) if hi else (ended or now)
+    return max(0.0, (end - start).total_seconds())
 
 
 def _method_key(method: str | None) -> str:
@@ -127,6 +146,7 @@ class FinanceSummaryService:
         hotel_id: UUID | None,
         date_from: date | None = None,
         date_to: date | None = None,
+        work: bool = False,
     ) -> dict:
         """Davr tushumi KIM tomonidan olingan — xodimlar kesimida.
 
@@ -136,6 +156,12 @@ class FinanceSummaryService:
         ("Mening hisobotim" va smena kassasi bilan bir xil ta'rif). Sana
         chegaralari `build` bilan AYNAN bir xil, ya'ni xodimlar bo'yicha
         tushum yig'indisi "Jami tushum" (bron to'lovlari + do'kon) ga teng.
+
+        `work=True` — qo'shimcha: xodim necha soat ishlagani
+        (`worked_minutes`, `session_count` — smena sessiyalarining davrga
+        tushgan qismi) va boshqa kirimlari (`other_income` — Kirim-chiqim,
+        `Income.created_by`). Faqat smenasi yoki kirimi bor xodim ham
+        ro'yxatga kiradi. Standart javob o'zgarmaydi (mobil ilova).
         """
         rows: dict = {}
 
@@ -153,6 +179,10 @@ class FinanceSummaryService:
                     "cash_expense": 0.0,
                     "methods": {},
                 }
+                if work:
+                    rows[user_id].update(
+                        worked_minutes=0, session_count=0, other_income=0.0, other_income_count=0
+                    )
             return rows[user_id]
 
         def method(r: dict, key: str | None) -> dict:
@@ -249,6 +279,51 @@ class FinanceSummaryService:
         ).all():
             row(user_id)["expense_count"] += int(count or 0)
 
+        if work:
+            # Ish vaqti: sessiyaning davrga tushgan qismi (mahalliy kun
+            # chegaralari — do'kon bilan bir xil). Tun yarmidan o'tgan smena
+            # ikki kunga bo'linadi; ochiq sessiya hozirgacha sanaladi.
+            # Smena yuritilmasa (oddiy rejim) sessiya yo'q — vaqt 0.
+            now = datetime.now(timezone.utc)
+            ses = select(ShiftSession.user_id, ShiftSession.started_at, ShiftSession.ended_at)
+            if hotel_id is not None:
+                ses = ses.where(ShiftSession.hotel_id == hotel_id)
+            if shop_to:
+                ses = ses.where(ShiftSession.started_at < shop_to)
+            if shop_from:
+                ses = ses.where(
+                    or_(ShiftSession.ended_at.is_(None), ShiftSession.ended_at > shop_from)
+                )
+            seconds: dict = {}
+            for user_id, started, ended in (await self.session.execute(ses)).all():
+                worked = overlap_seconds(started, ended, shop_from, shop_to, now)
+                if worked <= 0:
+                    continue
+                row(user_id)["session_count"] += 1
+                seconds[user_id] = seconds.get(user_id, 0.0) + worked
+            for user_id, total in seconds.items():
+                rows[user_id]["worked_minutes"] = round(total / 60)
+
+            # Boshqa kirimlar (bron to'lovi va do'kondan tashqari) — kim
+            # qabul qilgani; "qoldiqni belgilash" pul harakati emas
+            inc = select(
+                Income.created_by,
+                func.coalesce(func.sum(Income.amount), 0),
+                func.count(Income.id),
+            ).where(Income.kind == KIND_INCOME)
+            if hotel_id is not None:
+                inc = inc.where(Income.hotel_id == hotel_id)
+            if date_from:
+                inc = inc.where(Income.income_date >= date_from)
+            if date_to:
+                inc = inc.where(Income.income_date <= date_to)
+            for user_id, total, count in (
+                await self.session.execute(inc.group_by(Income.created_by))
+            ).all():
+                r = row(user_id)
+                r["other_income"] += _num(total)
+                r["other_income_count"] += int(count or 0)
+
         ids = [uid for uid in rows if uid is not None]
         people: dict = {}
         if ids:
@@ -285,17 +360,18 @@ class FinanceSummaryService:
         # qilgan, keyin ism bo'yicha (tartib har safar bir xil bo'lsin)
         items.sort(key=lambda i: (-i["revenue"], -i["expense"], i["name"] or ""))
 
-        return {
-            "items": items,
-            "total": {
-                "revenue": sum(i["revenue"] for i in items),
-                "income": sum(i["income"] for i in items),
-                "shop": sum(i["shop"] for i in items),
-                "refunds": sum(i["refunds"] for i in items),
-                "expense": sum(i["expense"] for i in items),
-                "payment_count": sum(i["payment_count"] for i in items),
-            },
+        total = {
+            "revenue": sum(i["revenue"] for i in items),
+            "income": sum(i["income"] for i in items),
+            "shop": sum(i["shop"] for i in items),
+            "refunds": sum(i["refunds"] for i in items),
+            "expense": sum(i["expense"] for i in items),
+            "payment_count": sum(i["payment_count"] for i in items),
         }
+        if work:
+            total["worked_minutes"] = sum(i["worked_minutes"] for i in items)
+            total["other_income"] = sum(i["other_income"] for i in items)
+        return {"items": items, "total": total}
 
     # ------------------------------------------------- kunlik qatorlar --
 
