@@ -203,6 +203,7 @@ class AuthService:
         if context is None:
             user.last_login_at = datetime.now(timezone.utc)
             token_hotel_id, token_branch_id = user.hotel_id, user.branch_id
+            token_branch_id = await self._admin_branch(user, token_branch_id)
         else:
             token_hotel_id, token_branch_id = context
 
@@ -284,7 +285,7 @@ class AuthService:
         elif user.user_type == ADMIN_TYPE and user.hotel_id:
             # Administrator tanlagan filial — faqat o'z mehmonxonasida
             _, chosen = await self._valid_context(user.hotel_id, payload.get("branch_id"))
-            token_branch_id = chosen or user.branch_id
+            token_branch_id = await self._admin_branch(user, chosen or user.branch_id)
 
         new_jti = generate_jti()
         token_data = {
@@ -315,6 +316,26 @@ class AuthService:
             "token_type": "bearer",
             "expires_in": settings.JWT_ACCESS_TOKEN_EXPIRE_MINUTES * 60,
         }
+
+    async def _admin_branch(self, user, preferred):
+        """Filiallari cheklangan administrator uchun token filiali: afzal
+        ko'rilgani ro'yxatda bo'lsa — o'sha, aks holda ro'yxatning birinchisi.
+        Filiali qolmagan bo'lsa kirish rad etiladi. Boshqalar uchun —
+        `preferred` o'zgarishsiz."""
+        if user.user_type != ADMIN_TYPE or not user.hotel_id:
+            return preferred
+        from app.application.services.hotel_admins import (
+            allowed_branch_ids,
+            no_branch_error,
+            pick_branch,
+        )
+
+        allowed = await allowed_branch_ids(self.session, user.id, user.hotel_id)
+        if allowed is None:
+            return preferred
+        if not allowed:
+            raise no_branch_error()
+        return pick_branch(allowed, preferred)
 
     async def logout(self, jti: str) -> None:
         await self.session_repo.revoke_session(jti)
@@ -361,6 +382,10 @@ class AuthService:
             own = current_user.get("hotel_id")
             hotel_stmt = hotel_stmt.where(Hotel.id == own)
             branch_stmt = branch_stmt.where(Branch.hotel_id == own)
+            # Filiallari cheklangan administrator — faqat o'ziga biriktirilganlar
+            allowed = current_user.get("allowed_branch_ids")
+            if allowed is not None:
+                branch_stmt = branch_stmt.where(Branch.id.in_(allowed))
         hotels = (await self.session.execute(hotel_stmt)).scalars().all()
         branches = (await self.session.execute(branch_stmt)).scalars().all()
         by_hotel: dict = {}
@@ -448,6 +473,24 @@ class AuthService:
                 ).scalars().all()
                 if not getattr(b, "is_deleted", False)
             ]
+            if user.user_type == ADMIN_TYPE:
+                # Cheklov tokendan emas, bazadan: sozlovchi ro'yxatni hozirgina
+                # o'zgartirgan bo'lishi mumkin
+                from app.application.services.hotel_admins import (
+                    BRANCH_NOT_ALLOWED_CODE,
+                    allowed_branch_ids,
+                    no_branch_error,
+                )
+
+                allowed = await allowed_branch_ids(self.session, user.id, hotel_id)
+                if allowed is not None:
+                    if not allowed:
+                        raise no_branch_error()
+                    if branch_id is not None and branch_id not in allowed:
+                        raise ForbiddenException(
+                            "Bu filial sizga biriktirilmagan", BRANCH_NOT_ALLOWED_CODE
+                        )
+                    branches = [b for b in branches if b.id in allowed]
             if branch_id is not None:
                 if not any(b.id == branch_id for b in branches):
                     raise ValidationException(

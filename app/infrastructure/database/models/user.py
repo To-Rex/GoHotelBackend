@@ -48,6 +48,12 @@ class User(FullMixin, SoftDeleteMixin, Base):
     allow_outside_work_hours: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="false"
     )
+    # Administrator uchun: faqat `user_branches` dagi filiallarga mas'ul.
+    # false — mehmonxonaning barcha filiali (avvalgidek). Faqat sozlovchi va
+    # tizim ma'muri o'zgartiradi (app/application/services/hotel_admins.py).
+    branch_restricted: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
     termination_date: Mapped[Optional[date]] = mapped_column(Date, nullable=True)
     last_login_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True), nullable=True

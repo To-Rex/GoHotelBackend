@@ -106,11 +106,29 @@ async def get_current_user(
     # Administrator / sozlovchi — tokendagi tanlov. Bo'lmasa — asosiy filial.
     # Shundan keyin sessiyadagi barcha so'rovlar shu filial bilan
     # cheklanadi (app/infrastructure/tenant/branch_scope.py).
+    #
+    # Filiallari cheklangan administrator — faqat o'ziga biriktirilganlar
+    # ichida: ro'yxat har so'rovda bazadan o'qiladi (sozlovchi o'zgartirsa
+    # ochiq sessiya ham darhol yangi ro'yxat bilan ishlaydi), tokendagi
+    # tanlov ro'yxatdan tashqarida bo'lsa e'tiborga olinmaydi.
+    allowed_branches = None
+    if user_type == "ADMIN" and hotel_id:
+        from app.application.services.hotel_admins import (
+            allowed_branch_ids,
+            no_branch_error,
+        )
+
+        allowed_branches = await allowed_branch_ids(
+            session, _safe_uuid(user_id), hotel_id
+        )
+        if allowed_branches is not None and not allowed_branches:
+            raise no_branch_error()
     branch_id = await resolve_request_branch(
         session,
         _safe_uuid(user_id),
         hotel_id,
         None if user_type == "EMPLOYEE" else _safe_uuid(payload.get("branch_id")),
+        allowed=allowed_branches,
     )
     set_branch_scope(session, hotel_id, branch_id)
 
@@ -144,6 +162,8 @@ async def get_current_user(
         "actual_user_type": user_type,
         "hotel_id": hotel_id,
         "branch_id": branch_id,
+        # None — cheklov yo'q; ro'yxat — administrator mas'ul filiallar
+        "allowed_branch_ids": allowed_branches,
         "permissions": payload.get("permissions", []),
         "jti": payload.get("jti", ""),
         "device_id": device_id,
@@ -188,9 +208,14 @@ async def resolve_request_branch(
     user_id: UUID | None,
     hotel_id: UUID | None,
     token_branch_id: UUID | None,
+    allowed: list[UUID] | None = None,
 ) -> UUID | None:
     """So'rov filiali: tokendagi (shu mehmonxonaniki bo'lsa), aks holda
     xodim yozuvidagi, u ham bo'lmasa — mehmonxonaning asosiy filiali.
+
+    `allowed` — filiallari cheklangan administratorning ro'yxati (asosiysi
+    birinchi): filial faqat shu ro'yxatdan tanlanadi, mos kelmasa —
+    ro'yxatning birinchisi. Hech qachon ro'yxatdan tashqariga chiqmaydi.
 
     Filial yozuvi sessiyaga (identity map) yuklanadi — keyin shu so'rovdagi
     sozlama o'qishlari (branch_settings) bazaga qayta bormaydi.
@@ -202,6 +227,13 @@ async def resolve_request_branch(
     from app.infrastructure.database.models.branch import Branch
     from app.infrastructure.database.models.user import User
 
+    if allowed is not None:
+        from app.application.services.hotel_admins import pick_branch
+
+        chosen = pick_branch(allowed, token_branch_id)
+        if chosen is not None:
+            await session.get(Branch, chosen)
+        return chosen
     if token_branch_id is not None:
         branch = await session.get(Branch, token_branch_id)
         if branch is not None and str(branch.hotel_id) == str(hotel_id):

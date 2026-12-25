@@ -526,6 +526,17 @@ class McpOAuthService:
             raise AccessDenied("AI connections (MCP) are turned off for this hotel branch")
         if isinstance(owner, Branch):
             branch_id = owner.id
+        if user.user_type == "ADMIN":
+            # Filiallari cheklangan administrator: ulanish ochilgan filial
+            # endi unga biriktirilmagan bo'lsa — qayta ulanish kerak
+            from app.application.services.hotel_admins import allowed_branch_ids
+
+            allowed = await allowed_branch_ids(self.session, user.id, grant.hotel_id)
+            if allowed is not None and branch_id not in allowed:
+                raise AccessDenied(
+                    "This connection was made for a hotel branch you no longer manage",
+                    reauth=True,
+                )
         permissions: list[str] = []
         if user.user_type == "EMPLOYEE":
             permissions = [p["code"] for p in await UserRepository(self.session).get_user_permissions(user.id)]

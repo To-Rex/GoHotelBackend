@@ -480,7 +480,10 @@ class FeedbackService:
 
     # ------------------------------------------------------------- xabarlar
     async def _notify_managers(self, fb: GuestFeedback, exclude: set[UUID]) -> None:
-        """Yangi shikoyat — mehmonxona ADMIN'lari va menejerlarga (shift.force_close)."""
+        """Yangi shikoyat — shu filialga mas'ul ADMIN'lar va menejerlarga
+        (shift.force_close)."""
+        from app.application.services.hotel_admins import admin_serves_branch
+
         try:
             admins = await self.session.execute(
                 select(User.id).where(
@@ -488,6 +491,7 @@ class FeedbackService:
                     User.user_type == "ADMIN",
                     User.is_deleted.is_(False),
                     User.status == "ACTIVE",
+                    *((admin_serves_branch(User, fb.branch_id),) if fb.branch_id else ()),
                 )
             )
             managers = await self.session.execute(

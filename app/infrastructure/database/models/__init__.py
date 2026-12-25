@@ -7,6 +7,7 @@ from app.infrastructure.database.models.room import Room
 from app.infrastructure.database.models.room_status_history import RoomStatusHistory
 from app.infrastructure.database.models.user import User
 from app.infrastructure.database.models.user_session import UserSession
+from app.infrastructure.database.models.user_branch import UserBranch
 from app.infrastructure.database.models.permission import Permission, UserPermission
 from app.infrastructure.database.models.guest import Guest
 from app.infrastructure.database.models.reservation import Reservation
@@ -62,7 +63,7 @@ from app.infrastructure.database.models.emehmon import EmehmonRegistration
 
 __all__ = [
     "Base", "Hotel", "Branch", "Building", "Floor", "RoomType", "HotelRoomType", "Room", "RoomStatusHistory",
-    "User", "UserSession", "Permission", "UserPermission", "Guest",
+    "User", "UserSession", "UserBranch", "Permission", "UserPermission", "Guest",
     "Reservation", "ReservationPenalty", "Service", "HotelService", "ReservationService",
     "HousekeepingTask", "ChecklistItem", "Problem",
     "Ledger", "JournalEntry", "JournalEntryLine",

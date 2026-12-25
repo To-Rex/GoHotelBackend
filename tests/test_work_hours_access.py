@@ -135,6 +135,8 @@ class FakeSession:
             return FakeResult(uuid.uuid4() if self.active_session else None)
         if "FROM user_sessions" in sql:
             return FakeResult(self.live_session)
+        if "branch_restricted" in sql:  # administratorning filiallari cheklanganmi
+            return FakeResult(False)
         if "FROM users" in sql:
             return FakeResult(self.user_row)
         raise AssertionError(f"Kutilmagan so'rov: {sql}")

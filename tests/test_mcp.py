@@ -40,6 +40,7 @@ from app.infrastructure.database.models.hotel import Hotel
 from app.infrastructure.database.models.oauth import OAuthClient, OAuthGrant
 from app.infrastructure.database.models.permission import Permission, UserPermission
 from app.infrastructure.database.models.user import User
+from app.infrastructure.database.models.user_branch import UserBranch
 from app.presentation.api.v1 import mcp as mcp_api
 
 
@@ -60,6 +61,7 @@ def run(body, mcp=None, user_type="EMPLOYEE"):
         tables = [
             Hotel.__table__, Branch.__table__, User.__table__, Permission.__table__,
             UserPermission.__table__, OAuthClient.__table__, OAuthGrant.__table__,
+            UserBranch.__table__,
         ]
         async with engine.begin() as conn:
             await conn.run_sync(lambda s: Base.metadata.create_all(s, tables=tables))
@@ -388,6 +390,31 @@ def test_access_stops_at_once_when_anything_is_switched_off():
             await svc.refresh({"refresh_token": tokens["refresh_token"]})
 
     run(body, mcp=ON_WRITE)
+
+
+def test_admin_connection_follows_the_branch_list():
+    """Filiallari cheklangan administrator: ulanish ochilgan filial undan
+    olinsa — ulanish to'xtaydi (boshqa filialga jimgina o'tib ketmaydi)."""
+    from app.application.services.hotel_admins import set_admin_branches
+
+    async def body(session):
+        svc, _, _, _, tokens = await connect(session)
+        token = tokens["access_token"]
+        assert (await svc.resolve_access(token)).branch_name == "Markaz"
+
+        other = Branch(id=uuid.uuid4(), hotel_id=HOTEL, name="Filial", code="F", is_main_branch=False, settings={})
+        session.add(other)
+        await session.flush()
+        user = await session.get(User, USER)
+        await set_admin_branches(session, user, [other.id])
+        with pytest.raises(AccessDenied) as err:
+            await svc.resolve_access(token)
+        assert err.value.reauth
+
+        await set_admin_branches(session, user, [other.id, BRANCH])
+        assert (await svc.resolve_access(token)).branch_name == "Markaz"
+
+    run(body, mcp=ON, user_type="ADMIN")
 
 
 def test_connections_list_and_revoke_rules():

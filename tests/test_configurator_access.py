@@ -136,6 +136,9 @@ class TokenSession:
         if "user_sessions" in str(stmt):
             self.session_queries += 1
             return Result(one=self.live)
+        if "branch_restricted" in str(stmt):
+            # Administratorning filiallari cheklanganmi — bitta yengil so'rov
+            return Result(one=False)
         if "FROM branches" in str(stmt):
             # Tokenda filial yo'q — xodimning yoki asosiy filial
             self.branch_queries += 1
@@ -250,6 +253,8 @@ class DbSession:
             return Result(items)
         if "FROM hotels" in sql:
             return Result(list(self.hotels.values()))
+        if "branch_restricted" in sql:  # administratorning filiallari cheklanmagan
+            return Result(one=False)
         raise AssertionError(sql)
 
     def add(self, obj):

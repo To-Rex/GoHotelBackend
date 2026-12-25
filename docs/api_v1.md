@@ -2870,6 +2870,60 @@ Every action is written to the audit log: `HOSTESS_CHECK_IN`,
 
 ---
 
+### Hotel admins (administrator responsible for several branches)
+
+An administrator normally manages **every** branch of the hotel. The configurator or the
+system administrator can limit an administrator to a list of branches. Only they manage
+this: an administrator cannot change their own or another administrator's account or
+branch list (`403 SETTINGS_CONFIGURATOR_ONLY`).
+
+| Method | Path                  | Who                                   | Description                         |
+| ------ | --------------------- | ------------------------------------- | ----------------------------------- |
+| GET    | `/admins/`            | configurator / SUPER_ADMIN (in hotel) | Administrators of the chosen hotel  |
+| POST   | `/admins/`            | configurator / SUPER_ADMIN (in hotel) | Create an administrator             |
+| PUT    | `/admins/{admin_id}`  | configurator / SUPER_ADMIN (in hotel) | Edit account, status, branch list   |
+
+**POST body:** `username` (≥3), `password` (≥6), `first_name`, `last_name?`, `phone?`, `email?`,
+`all_branches` (default `true`), `branch_ids` (required, at least one, when `all_branches` is `false`).
+
+**PUT body:** any of the fields above plus `status` (`ACTIVE` / `INACTIVE`). Only the fields sent
+are changed; `all_branches: true` removes the limit, `all_branches: false` + `branch_ids` sets it.
+
+**Response item:**
+
+```json
+{
+  "id": "…", "username": "sardor", "first_name": "Sardor", "last_name": "Aliyev",
+  "phone": null, "email": null, "status": "ACTIVE", "last_login_at": null,
+  "all_branches": false,
+  "branch_ids": ["<branch id>", "<branch id>"]
+}
+```
+
+**Rules**
+
+- `all_branches: true` — every branch, including branches opened later (the previous behaviour).
+- A limited administrator works only inside the list: `GET /auth/context/options` and
+  `GET /branches/` return only those branches, `POST /auth/context` with another branch →
+  `403 BRANCH_NOT_ALLOWED`, and a token that names another branch is served from the first
+  branch of the list. The list is read on every request, so a change applies to open sessions at once.
+- A limited administrator whose branches were all removed cannot sign in or work:
+  `403 NO_BRANCH_ACCESS` (the limit never turns into "all branches" by itself).
+- A limited administrator cannot open a new branch (`403 BRANCH_SCOPE_LIMITED`) and can add or
+  move employees only to their own branches (`403 BRANCH_SCOPE`).
+- Notifications about another branch (debt reminders, complaints, shift approvals, panel
+  broadcasts) are not sent to a limited administrator.
+- Errors: `USERNAME_EXISTS` (409), `USERNAME_TOO_SHORT`, `PASSWORD_TOO_SHORT`, `NAME_REQUIRED`,
+  `BRANCH_REQUIRED`, `BRANCH_NOT_IN_HOTEL`, `INVALID_STATUS` (422), `ADMIN_NOT_FOUND` (404).
+- Audit: `ADMIN_CREATE`, `ADMIN_UPDATE` (the password is never written).
+
+The system panel has the same control: `GET /superadmin/hotels/{hotel_id}/users` returns
+`all_branches` / `branch_ids`, `POST /superadmin/hotels/{hotel_id}/users` accepts `branch_ids`
+for an `ADMIN`, and `PUT /superadmin/staff/{user_id}/branches` (`{"all_branches": bool,
+"branch_ids": [...]}`) changes the list.
+
+---
+
 ### Notifications
 
 **GET /notifications**

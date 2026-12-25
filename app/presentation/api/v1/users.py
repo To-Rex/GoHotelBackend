@@ -32,7 +32,11 @@ def _get_hotel_id(current_user: dict) -> UUID | None:
 def _assert_own_branch(current_user: dict, branch_id) -> None:
     """Filial ichidagi xodim (menejer) faqat O'Z filialiga xodim qo'sha
     yoki o'tkaza oladi. Administrator — o'z mehmonxonasining istalgan
-    filialiga (filial mehmonxonaniki ekani servisda tekshiriladi)."""
+    filialiga (filial mehmonxonaniki ekani servisda tekshiriladi);
+    filiallari cheklangani — faqat o'ziga biriktirilganlarga."""
+    allowed = current_user.get("allowed_branch_ids")
+    if branch_id is not None and allowed is not None and branch_id not in allowed:
+        raise ForbiddenException("Bu filial sizga biriktirilmagan", "BRANCH_SCOPE")
     if (
         branch_id is None
         or current_user.get("user_type") != "EMPLOYEE"

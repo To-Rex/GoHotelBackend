@@ -16,6 +16,11 @@ from uuid import UUID
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.application.services.hotel_admins import (
+    allowed_branch_ids,
+    set_admin_branches,
+    valid_branches,
+)
 from app.core.exceptions import (
     ConflictException,
     NotFoundException,
@@ -28,6 +33,7 @@ from app.infrastructure.database.models.hotel import Hotel
 from app.infrastructure.database.models.reservation import Reservation
 from app.infrastructure.database.models.room import Room
 from app.infrastructure.database.models.user import User
+from app.infrastructure.database.models.user_branch import UserBranch
 
 HOTEL_STATUSES = ("ACTIVE", "INACTIVE", "SUSPENDED")
 
@@ -401,6 +407,17 @@ class EstateService:
                 )
             ).all()
         )
+        # Administratorning filial mas'uliyati (hotel_admins): cheklanmagani
+        # — barcha filial, cheklangani — faqat ro'yxatdagilar
+        responsible: dict = {}
+        for user_id, branch_id in (
+            await self.session.execute(
+                select(UserBranch.user_id, UserBranch.branch_id).where(
+                    UserBranch.user_id.in_([u.id for u in rows if u.branch_restricted])
+                )
+            )
+        ).all():
+            responsible.setdefault(user_id, []).append(str(branch_id))
         return [
             {
                 "id": str(u.id),
@@ -413,12 +430,29 @@ class EstateService:
                 "phone": u.phone,
                 "branch_id": str(u.branch_id) if u.branch_id else None,
                 "branch_name": branches.get(u.branch_id),
+                "all_branches": not u.branch_restricted,
+                "branch_ids": responsible.get(u.id, []),
                 "last_login_at": (
                     u.last_login_at.isoformat() if u.last_login_at else None
                 ),
             }
             for u in rows
         ]
+
+    async def set_admin_branches(
+        self, user_id: UUID, branch_ids: list[UUID] | None
+    ) -> dict:
+        """Administratorning mas'ul filiallari: `None` — barcha filial."""
+        user = await self.session.get(User, user_id)
+        if user is None or user.is_deleted:
+            raise NotFoundException("Xodim topilmadi", "USER_NOT_FOUND")
+        found = await set_admin_branches(self.session, user, branch_ids)
+        return {
+            "id": str(user.id),
+            "all_branches": found is None,
+            "branch_ids": [str(b) for b in found or []],
+            "branch_id": str(user.branch_id) if user.branch_id else None,
+        }
 
     async def move_staff_to_branch(self, user_id: UUID, branch_id: UUID) -> dict:
         """Xodimni o'z mehmonxonasining boshqa filialiga o'tkazish.
@@ -432,6 +466,13 @@ class EstateService:
         branch = await self.session.get(Branch, branch_id)
         if branch is None or branch.hotel_id != user.hotel_id:
             raise ValidationException("Filial bu mehmonxonaga tegishli emas", "BRANCH_NOT_IN_HOTEL")
+        if user.branch_restricted:
+            allowed = await allowed_branch_ids(self.session, user.id, user.hotel_id) or []
+            if branch.id not in allowed:
+                raise ValidationException(
+                    "Bu filial administratorning mas'ul filiallari ro'yxatida yo'q",
+                    "BRANCH_NOT_ALLOWED",
+                )
         user.branch_id = branch.id
         await self.session.flush()
         return {"id": str(user.id), "branch_id": str(branch.id), "branch_name": branch.name}
@@ -490,6 +531,14 @@ class EstateService:
             ).scalars().first()
             branch_id = branch.id if branch else None
 
+        # Administratorni bir nechta filialga mas'ul qilish: ro'yxat hisob
+        # yaratilishidan OLDIN tekshiriladi (yarim yaratilgan qolmasin)
+        admin_branches = None
+        if user_type == "ADMIN" and data.get("branch_ids"):
+            admin_branches = await valid_branches(
+                self.session, hotel_id, data["branch_ids"]
+            )
+
         user = User(
             hotel_id=hotel_id,
             branch_id=branch_id,
@@ -504,6 +553,8 @@ class EstateService:
         )
         self.session.add(user)
         await self.session.flush()
+        if admin_branches:
+            await set_admin_branches(self.session, user, admin_branches)
         await self.session.refresh(user)
         return {
             "id": str(user.id),
@@ -514,6 +565,7 @@ class EstateService:
             "status": user.status,
             "email": user.email,
             "phone": user.phone,
+            "all_branches": not user.branch_restricted,
             "last_login_at": None,
         }
 

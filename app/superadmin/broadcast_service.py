@@ -13,6 +13,7 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.application.services.hotel_admins import admin_serves_branch
 from app.core.exceptions import NotFoundException, ValidationException
 from app.infrastructure.database.models.branch import Branch
 from app.infrastructure.database.models.hotel import Hotel
@@ -53,11 +54,14 @@ class BroadcastService:
             User.is_deleted.is_(False),
             User.status == "ACTIVE",
         )
+        # Filiallari cheklangan administrator — faqat o'zi mas'ul filial
+        # xabarini oladi
+        admins = (User.user_type == "ADMIN") & admin_serves_branch(User, branch.id)
         if audience == "admins":
-            stmt = stmt.where(User.user_type == "ADMIN")
+            stmt = stmt.where(admins)
         else:
-            # Filial xodimlari va mehmonxona administratorlari
-            stmt = stmt.where((User.branch_id == branch.id) | (User.user_type == "ADMIN"))
+            # Filial xodimlari va shu filialga mas'ul administratorlar
+            stmt = stmt.where((User.branch_id == branch.id) | admins)
         return list((await self.session.execute(stmt)).scalars().all())
 
     async def send(

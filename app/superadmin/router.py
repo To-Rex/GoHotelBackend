@@ -413,6 +413,25 @@ async def move_staff_branch(
     return await EstateService(session).move_staff_to_branch(user_id, data.branch_id)
 
 
+class AdminBranchesRequest(BaseModel):
+    # True — barcha filial (cheklovsiz); False — faqat `branch_ids`
+    all_branches: bool = False
+    branch_ids: list[UUID] = Field(default_factory=list)
+
+
+@router.put("/staff/{user_id}/branches")
+async def set_admin_branches(
+    data: AdminBranchesRequest,
+    user_id: UUID = Path(),
+    session: AsyncSession = Depends(get_db),
+    _: PanelUser = Depends(current_panel_user),
+):
+    """Administratorni bir nechta filialga mas'ul qilish (yoki barchasiga)."""
+    return await EstateService(session).set_admin_branches(
+        user_id, None if data.all_branches else data.branch_ids
+    )
+
+
 @router.post("/staff/{user_id}/password")
 async def reset_staff_password(
     data: PasswordRequest,
@@ -478,6 +497,8 @@ class StaffCreateRequest(BaseModel):
     email: str | None = Field(default=None, max_length=255)
     phone: str | None = Field(default=None, max_length=50)
     branch_id: UUID | None = None
+    # Faqat administrator uchun: bo'sh — barcha filial, aks holda faqat shular
+    branch_ids: list[UUID] = Field(default_factory=list)
 
 
 @router.post("/hotels/{hotel_id}/users")

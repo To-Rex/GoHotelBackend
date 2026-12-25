@@ -95,9 +95,11 @@ async def recipients(
 ) -> set[UUID]:
     """Administratorlar va SHU FILIALDA to'lov qabul qila oladigan xodimlar.
 
-    Filial — berilgani yoki so'rov filiali (branch_scope); administratorlar
-    hamma filialni boshqaradi, shuning uchun ular har doim oladi.
+    Filial — berilgani yoki so'rov filiali (branch_scope). Administrator
+    hamma filialni boshqaradi va har doim oladi; filiallari cheklangani —
+    faqat o'zi mas'ul filial bo'yicha.
     """
+    from app.application.services.hotel_admins import admin_serves_branch
     from app.infrastructure.tenant.branch_scope import scoped_branch_id
 
     branch_id = branch_id or scoped_branch_id(session, hotel_id)
@@ -107,6 +109,7 @@ async def recipients(
             User.user_type == "ADMIN",
             User.is_deleted.is_(False),
             User.status == "ACTIVE",
+            *((admin_serves_branch(User, branch_id),) if branch_id else ()),
         )
     )
     cashiers = await session.execute(

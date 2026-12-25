@@ -151,7 +151,9 @@ async def branch_usage(session: AsyncSession, branch_id: UUID) -> dict[str, int]
             text(
                 "SELECT table_name FROM information_schema.columns "
                 "WHERE table_schema = current_schema() AND column_name = 'branch_id' "
-                "AND table_name <> 'branches'"
+                # Faqat haqiqiy bog'lanish (uuid): so'rovlar jurnalida branch_id
+                # matn — u ish ma'lumoti emas va uuid bilan solishtirib bo'lmaydi
+                "AND data_type = 'uuid' AND table_name <> 'branches'"
             )
         )
     ).scalars().all()
@@ -165,7 +167,9 @@ async def branch_usage(session: AsyncSession, branch_id: UUID) -> dict[str, int]
     if users:
         usage["users"] = int(users)
     for table in sorted(tables):
-        if table == "users":
+        # user_branches — administratorning filial mas'uliyati: ish ma'lumoti
+        # emas, filial bilan birga o'chadi (ON DELETE CASCADE)
+        if table in ("users", "user_branches"):
             continue
         if table in CATALOG_TABLES:
             continue

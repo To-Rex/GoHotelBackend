@@ -19,6 +19,7 @@ from uuid import UUID
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.application.services.hotel_admins import admin_serves_branch
 from app.core.config import settings as app_settings
 from app.core.exceptions import (
     ConflictException,
@@ -1431,6 +1432,18 @@ class ShiftService:
                     User.is_deleted.is_(False),
                     User.status == "ACTIVE",
                     User.user_type.in_(("ADMIN", "SUPER_ADMIN", "EMPLOYEE")),
+                    # Filiallari cheklangan administrator — faqat o'zi mas'ul
+                    # filial smenasi bo'yicha
+                    *(
+                        (
+                            or_(
+                                User.user_type != "ADMIN",
+                                admin_serves_branch(User, s.branch_id),
+                            ),
+                        )
+                        if s.branch_id
+                        else ()
+                    ),
                 )
             )
             admin_ids: set = set()

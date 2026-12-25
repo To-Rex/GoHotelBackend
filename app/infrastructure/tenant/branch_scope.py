@@ -41,7 +41,7 @@ from dataclasses import dataclass
 from typing import Iterator
 from uuid import UUID
 
-from sqlalchemy import event, inspect, or_, select, text
+from sqlalchemy import and_, event, inspect, or_, select, text
 from sqlalchemy.orm import Session, with_loader_criteria
 
 from app.shared.mixins import BranchScoped, BranchShared
@@ -198,13 +198,18 @@ def without_branch_scope(session) -> Iterator[None]:
 
 
 def users_in_branch(user_model, session, hotel_id: UUID | None = None):
-    """Xodimlar ro'yxati uchun shart: joriy filial xodimlari + mehmonxona
-    administratorlari (ular hamma filialni boshqaradi). Filial yo'q bo'lsa
-    — shart yo'q (`None`)."""
+    """Xodimlar ro'yxati uchun shart: joriy filial xodimlari + shu filialga
+    mas'ul administratorlar (cheklanmagan administrator hamma filialni
+    boshqaradi). Filial yo'q bo'lsa — shart yo'q (`None`)."""
+    from app.application.services.hotel_admins import admin_serves_branch
+
     branch_id = scoped_branch_id(session, hotel_id)
     if branch_id is None:
         return None
-    return or_(user_model.branch_id == branch_id, user_model.user_type == "ADMIN")
+    return or_(
+        user_model.branch_id == branch_id,
+        and_(user_model.user_type == "ADMIN", admin_serves_branch(user_model, branch_id)),
+    )
 
 
 # ------------------------------------------------------------- filtr --

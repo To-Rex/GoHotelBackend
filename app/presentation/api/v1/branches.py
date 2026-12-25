@@ -29,10 +29,14 @@ def _get_hotel_id(current_user: dict) -> UUID | None:
 
 
 def _assert_branch_visible(current_user: dict, branch_id) -> None:
-    """Xodim boshqa filialni ko'rmaydi va boshqara olmaydi."""
+    """Xodim boshqa filialni ko'rmaydi va boshqara olmaydi. Filiallari
+    cheklangan administrator — faqat o'ziga biriktirilganlarni."""
     if current_user.get("user_type") == "EMPLOYEE" and str(branch_id) != str(
         current_user.get("branch_id")
     ):
+        raise NotFoundException("Branch not found", "BRANCH_NOT_FOUND")
+    allowed = current_user.get("allowed_branch_ids")
+    if allowed is not None and branch_id not in allowed:
         raise NotFoundException("Branch not found", "BRANCH_NOT_FOUND")
 
 
@@ -56,6 +60,10 @@ async def list_branches(
     if current_user.get("user_type") == "EMPLOYEE":
         own = current_user.get("branch_id")
         branches = [b for b in branches if b.id == own]
+    # Filiallari cheklangan administrator — faqat o'ziga biriktirilganlar
+    allowed = current_user.get("allowed_branch_ids")
+    if allowed is not None:
+        branches = [b for b in branches if b.id in allowed]
     return branches
 
 
@@ -74,6 +82,13 @@ async def create_branch(
         h_id = _get_hotel_id(current_user)
     if not h_id:
         raise ForbiddenException("Hotel context required")
+    # Yangi filial ochish — butun mehmonxona darajasidagi ish: filiallari
+    # cheklangan administrator uni ocha olmaydi (o'zi ham kira olmasdi)
+    if current_user.get("allowed_branch_ids") is not None:
+        raise ForbiddenException(
+            "Yangi filialni faqat barcha filialga mas'ul administrator ocha oladi",
+            "BRANCH_SCOPE_LIMITED",
+        )
     service = BranchService(session)
     return await service.create_branch(h_id, data.model_dump())
 
