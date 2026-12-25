@@ -206,6 +206,15 @@ async def notify_checkout_with_debt(
             if note:
                 body += f". Sabab: {note}"
             entity_type = TYPE_ACK
+        elif event == "hostess":
+            # Hostes pul olmaydi — mehmon ketganini tasdiqladi, xolos
+            title = "Qarzdor mehmon chiqdi"
+            body = (
+                f"{f'Hostes {actor_name}' if actor_name else 'Hostes'}: "
+                f"{_who(guest_name, room_number)} chiqib ketdi — mehmonning "
+                f"qarzi {amount} so'm ({why}). To'lovni undiring"
+            )
+            entity_type = TYPE_CLEANER
         else:
             title = "Qarzdor mehmon chiqmoqda"
             body = (

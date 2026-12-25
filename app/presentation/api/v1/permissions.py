@@ -26,9 +26,9 @@ def _get_hotel_id(current_user: dict) -> UUID | None:
 
 
 # Menejer (EMPLOYEE turi, permission.assign ruxsatiga ega xodim) faqat
-# "Farrosh", "Texnik xizmat" va "Qabulxona xodimi" rollari doirasidagi
-# ruxsatlarni bera/olib tashlay oladi. ADMIN va SUPER_ADMIN uchun cheklov yo'q.
-# Frontenddagi shu uch shablon bilan bir xil to'plam.
+# "Farrosh", "Texnik xizmat", "Qabulxona xodimi" va "Hostes" rollari
+# doirasidagi ruxsatlarni bera/olib tashlay oladi. ADMIN va SUPER_ADMIN uchun
+# cheklov yo'q. Frontenddagi shu to'rt shablon bilan bir xil to'plam.
 MANAGER_ASSIGNABLE_PATTERNS = (
     "room.view",
     "room.status.update",
@@ -45,6 +45,9 @@ MANAGER_ASSIGNABLE_PATTERNS = (
     "finance.invoice.create",
     "finance.payment.create",
     "feedback.*",
+    # Hostes shabloni: kirish/chiqish/tozalashni tasdiqlash — qabulxona
+    # huquqlarining tor qismi, pul va bron tahririsiz
+    "hostess.*",
 )
 
 
@@ -74,8 +77,8 @@ async def _ensure_manager_scope(
     for perm in result.scalars().all():
         if not _is_manager_assignable(perm.code):
             raise ForbiddenException(
-                "Menejer faqat Farrosh, Texnik xizmat va Qabulxona xodimi "
-                "rollari doirasidagi ruxsatlarni o'zgartira oladi",
+                "Menejer faqat Farrosh, Texnik xizmat, Qabulxona xodimi va "
+                "Hostes rollari doirasidagi ruxsatlarni o'zgartira oladi",
                 "MANAGER_SCOPE_LIMITED",
             )
 

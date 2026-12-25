@@ -29,6 +29,7 @@ from app.presentation.api.v1 import (
     tasks,
     problems,
     reception,
+    hostess,
     maintenance,
     expenses,
     emehmon,
@@ -72,6 +73,7 @@ api_router.include_router(amenities.router, prefix="/amenities", tags=["Amenitie
 api_router.include_router(tasks.router, prefix="/tasks", tags=["Mobile Tasks"])
 api_router.include_router(problems.router, prefix="/problems", tags=["Mobile Problems"])
 api_router.include_router(reception.router, prefix="/reception", tags=["Mobile Reception"])
+api_router.include_router(hostess.router, prefix="/hostess", tags=["Hostess"])
 api_router.include_router(maintenance.router, prefix="/maintenance", tags=["Maintenance"])
 api_router.include_router(expenses.router, prefix="/expenses", tags=["Expenses"])
 api_router.include_router(shop.router, prefix="/shop", tags=["Shop"])

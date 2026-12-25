@@ -2804,6 +2804,72 @@ works through an MCP server, as that employee and within their role.
 
 ---
 
+### Hostess (guest arrived / guest left / room cleaned)
+
+A hostess confirms three events and nothing else — no prices, no payments,
+no booking edits. Each event is its own permission, so an employee can be
+given only one of them. `ADMIN` / `SUPER_ADMIN` have all three. Used by the
+web page `/hostess` and by the mobile app.
+
+| Permission | Allows |
+|---|---|
+| `hostess.check_in` | confirm that a guest has arrived |
+| `hostess.check_out` | confirm that a guest has left |
+| `hostess.room_clean` | confirm that a room has been cleaned |
+
+Responses never contain amounts. `has_debt` is a yes/no flag only.
+
+| Method | Path | Permission | Description |
+|---|---|---|---|
+| GET | `/hostess/board` | any of the three | Lists for the three actions; a section the user has no permission for comes back empty (see `can`). `403 HOSTESS_ONLY` if the user has none |
+| POST | `/hostess/reservations/{id}/arrived` | `hostess.check_in` | Same rules as `/reservations/{id}/check-in`: reservation `CONFIRMED`, room `RESERVED`, check-in date reached → reservation `CHECKED_IN`, room `OCCUPIED` |
+| POST | `/hostess/reservations/{id}/departed` | `hostess.check_out` | Same path as "guest is leaving" (`/reservations/{id}/request-checkout`): room → `CLEANING`, a cleaning task goes to the cleaner; the reservation closes (`CHECKED_OUT`) when the cleaning is confirmed. **Debt does not block the hostess** (she takes no money): cashiers and management get an immediate notification and the response carries `has_debt: true` |
+| POST | `/hostess/rooms/{id}/cleaned` | `hostess.room_clean` | Completes the room's active cleaning tasks (same path as the cleaner's "finish"): the room becomes `AVAILABLE` (or `MAINTENANCE` / `INSPECTION` if such work is still open), a reservation marked as leaving is closed, the assigned cleaner is notified. A `CLEANING` room without a task is simply freed |
+
+`GET /hostess/board` response:
+
+```json
+{
+  "can": {"check_in": true, "check_out": true, "room_clean": true},
+  "arrivals": [{
+    "reservation_id": "uuid", "reservation_number": "RES-...", "room_id": "uuid",
+    "room_number": "101", "room_status": "RESERVED", "guest_name": "Ali Valiyev",
+    "guests": 2, "booking_type": "DAILY",
+    "check_in_date": "2026-12-26", "check_out_date": "2026-12-28",
+    "check_in_datetime": null, "check_out_datetime": null,
+    "ready": true
+  }],
+  "in_house": [{
+    "...": "same fields as an arrival, without `ready`",
+    "expected_checkout": "2026-12-28T12:00:00", "minutes_until_checkout": 2890,
+    "is_overdue": false, "has_debt": false
+  }],
+  "cleaning": [{
+    "room_id": "uuid", "room_number": "102", "room_status": "CLEANING",
+    "task_status": "IN_PROGRESS", "progress": 40, "cleaner_name": "Zarina A",
+    "started_at": "2026-12-26T09:10:00+00:00"
+  }]
+}
+```
+
+- `arrivals` — `CONFIRMED` reservations whose check-in date has come;
+  `ready: false` means the room is not `RESERVED` yet (previous guest still
+  in, or the room is being cleaned) and the arrival cannot be confirmed.
+- `in_house` — `CHECKED_IN` guests whose departure is not marked yet, the
+  one closest to (or past) check-out first.
+- `cleaning` — rooms in `CLEANING`; `task_status: null` means the room has no
+  open cleaning task.
+
+Errors (business refusals are never `403`, so clients can show the reason):
+`404 RESERVATION_NOT_FOUND` / `ROOM_NOT_FOUND`; `422 INVALID_STATUS`,
+`ROOM_NOT_READY`, `NOT_CHECK_IN_DATE` (arrived); `409 NOT_CHECKED_IN`,
+`CHECKOUT_ALREADY_REQUESTED` (departed); `409 ROOM_NOT_CLEANING` (cleaned).
+
+Every action is written to the audit log: `HOSTESS_CHECK_IN`,
+`HOSTESS_CHECK_OUT`, `HOSTESS_ROOM_CLEAN`.
+
+---
+
 ### Notifications
 
 **GET /notifications**

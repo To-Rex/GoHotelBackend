@@ -99,6 +99,11 @@ PERMISSIONS = [
     ("feedback.view", "View Guest Feedback", "feedback", "View guest requests, suggestions and complaints"),
     ("feedback.create", "Record Guest Feedback", "feedback", "Record guest requests, suggestions and complaints"),
     ("feedback.manage", "Manage Guest Feedback", "feedback", "Assign, respond to, close and delete guest feedback"),
+    # Hostess module — mijoz kirdi / chiqdi / xona tozalandi (pulsiz, bron
+    # tahririsiz). Kodlar: app/application/services/hostess_service.py
+    ("hostess.check_in", "Confirm Guest Arrival", "hostess", "Confirm that a guest has arrived (check-in)"),
+    ("hostess.check_out", "Confirm Guest Departure", "hostess", "Confirm that a guest has left (starts check-out)"),
+    ("hostess.room_clean", "Confirm Room Cleaned", "hostess", "Confirm that a room has been cleaned"),
 ]
 
 

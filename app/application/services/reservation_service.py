@@ -2177,9 +2177,11 @@ class ReservationService:
         acknowledge_debt: bool = False,
         debt_note: str | None = None,
         enforce_debt: bool = True,
+        debt_event: str = "cleaner",
     ) -> Reservation:
         """Chiqish jarayonini boshlash: resepsiya "mehmon chiqmoqda" deb
-        belgilaydi yoki farrosh "xonani tozalash"ni bosadi.
+        belgilaydi, farrosh "xonani tozalash"ni bosadi yoki hostes mijoz
+        chiqqanini tasdiqlaydi.
 
         Bron darhol yopilmaydi: xona CLEANING holatiga o'tadi, farroshga
         tozalash vazifasi boradi (push bilan). Farrosh vazifani yakunlagach
@@ -2193,6 +2195,7 @@ class ReservationService:
         yozib (`debt_note`) davom etadi, bu kim/qachon/nima uchun bilan
         bronga yoziladi. Farrosh tugmasi (`enforce_debt=False`) to'xtatilmaydi:
         u pul olmaydi — buning o'rniga kassirlarga darhol xabar ketadi.
+        Hostes ham shunday (`debt_event="hostess"` — xabar matni boshqa).
         """
         reservation = await self.repo.get_by_id(reservation_id, hotel_id)
         if not reservation:
@@ -2212,7 +2215,8 @@ class ReservationService:
             raise NotFoundException("Room not found", "ROOM_NOT_FOUND")
 
         debt_event, debt = await self._checkout_debt_gate(
-            reservation, user_id, acknowledge_debt, debt_note, enforce_debt
+            reservation, user_id, acknowledge_debt, debt_note, enforce_debt,
+            debt_event,
         )
 
         if reservation.checkout_requested_at is None:
@@ -2315,11 +2319,14 @@ class ReservationService:
         acknowledge: bool,
         note: str | None,
         enforce: bool,
+        unenforced_event: str = "cleaner",
     ) -> tuple[str | None, dict | None]:
         """Chiqishdan oldin qarzni tekshiradi.
 
         ``(hodisa, hisob)`` qaytaradi: hodisa — "acknowledged" (qarz bilan
-        chiqarildi), "cleaner" (farrosh boshladi) yoki qarz yo'q bo'lsa None.
+        chiqarildi), to'xtatilmaydigan chaqiruvchi (`unenforced_event`:
+        "cleaner" — farrosh boshladi, "hostess" — hostes tasdiqladi) yoki
+        qarz yo'q bo'lsa None.
         """
         from app.application.services.debt_service import (
             MIN_DEBT,
@@ -2356,7 +2363,7 @@ class ReservationService:
                 "yoki sababini yozib, qarz bilan chiqaring",
                 "CHECKOUT_DEBT",
             )
-        return "cleaner", debt
+        return unenforced_event, debt
 
     async def mark_no_show(
         self, reservation_id: UUID, hotel_id: UUID, user_id: UUID
