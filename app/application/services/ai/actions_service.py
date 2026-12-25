@@ -172,6 +172,22 @@ def _schema_fields(method: str, path: str) -> list[dict] | None:
     return ep.body["fields"]
 
 
+def prepare_body(spec: catalog.ActionSpec, canonical: str, groups: dict, body: dict | None, branch_id) -> dict:
+    """Amal tanasi: sxemada yo'q maydonlar tashlanadi, filial va yo'ldagi
+    id takrorlari o'zi to'ldiriladi (yordamchi va MCP uchun umumiy)."""
+    clean = dict(body or {})
+    schema = _schema_fields(spec.method, canonical)
+    if schema:
+        known = {f["name"] for f in schema}
+        for k in [k for k in clean if k not in known]:
+            clean.pop(k, None)
+        if "branch_id" in known and not clean.get("branch_id") and branch_id:
+            clean["branch_id"] = str(branch_id)
+        if "invoice_id" in known and not clean.get("invoice_id") and groups.get("id"):
+            clean["invoice_id"] = groups["id"]
+    return clean
+
+
 def build_fields(action: AiAction) -> list[dict]:
     body = action.body or {}
     meta = action.result or {}
@@ -290,18 +306,7 @@ class AiActionService:
         spec, groups, canonical = self.validate_proposal(method, path)
         if body is not None and not isinstance(body, dict):
             raise ActionRejected("body must be a JSON object")
-        clean = dict(body or {})
-        schema = _schema_fields(spec.method, canonical)
-        if schema:
-            known = {f["name"] for f in schema}
-            dropped = [k for k in clean if k not in known]
-            for k in dropped:
-                clean.pop(k, None)
-            # Avtomatik to'ldirish: filial va yo'ldagi id takrorlari
-            if "branch_id" in known and not clean.get("branch_id") and ctx.get("branch_id"):
-                clean["branch_id"] = str(ctx["branch_id"])
-            if "invoice_id" in known and not clean.get("invoice_id") and groups.get("id"):
-                clean["invoice_id"] = groups["id"]
+        clean = prepare_body(spec, canonical, groups, body, ctx.get("branch_id"))
         labels = {
             str(k): str(v)[:120] for k, v in (field_labels or {}).items() if isinstance(k, str) and v not in (None, "")
         }
@@ -642,6 +647,6 @@ def _error_text(status: int, detail: str) -> str:
 
 
 __all__ = [
-    "ActionRejected", "AiActionService", "FIELD_LABELS", "build_fields", "compact_result",
+    "ActionRejected", "AiActionService", "FIELD_LABELS", "build_fields", "compact_result", "prepare_body",
     "TRUSTED_UNDO_MINUTES",
 ]

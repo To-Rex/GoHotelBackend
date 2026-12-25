@@ -35,6 +35,7 @@ from app.infrastructure.database.models.expense import Expense
 from app.infrastructure.database.models.expense_category import ExpenseCategory
 from app.infrastructure.database.models.income import Income
 from app.infrastructure.database.models.presence import UserPresence
+from app.infrastructure.database.models.oauth import OAuthClient, OAuthGrant
 from app.infrastructure.database.models.webauthn_credential import WebAuthnCredential
 from app.infrastructure.database.models.webauthn_challenge import WebAuthnChallenge
 from app.infrastructure.database.models.shop import ShopProduct, ShopBatch, ShopSale, ShopSaleItem, ShopSalePayment, ShopWriteoff
@@ -66,7 +67,7 @@ __all__ = [
     "HousekeepingTask", "ChecklistItem", "Problem",
     "Ledger", "JournalEntry", "JournalEntryLine",
     "Invoice", "InvoiceLineItem", "InvoiceItem", "Payment", "AuditLog",
-    "FileAttachment", "Notification", "Report", "Expense", "ExpenseCategory", "Income", "UserPresence",
+    "FileAttachment", "Notification", "Report", "Expense", "ExpenseCategory", "Income", "UserPresence", "OAuthClient", "OAuthGrant",
     "Amenity", "HotelAmenity", "RoomAmenity",
     "WebAuthnCredential", "WebAuthnChallenge",
     "ShopProduct", "ShopBatch", "ShopSale", "ShopSaleItem", "ShopSalePayment", "ShopWriteoff",

@@ -2751,6 +2751,59 @@ admin, super admin, configurator; incidents — super admin and configurator.
 
 ---
 
+### MCP (external AI apps: Claude, ChatGPT, ...)
+
+An employee connects an external AI app to their own account; the app then
+works through an MCP server, as that employee and within their role.
+
+- **Server URL (given to the AI app):** `{PUBLIC_URL}/api/v1/mcp` —
+  Streamable HTTP, stateless: one JSON-RPC message (or a batch) per `POST`,
+  JSON response; notifications get `202`; `GET` / `DELETE` → `405`.
+  Protocol versions `2025-11-25`, `2025-06-18`, `2025-03-26` (the newer
+  `2026-07-28` revision is not implemented: `server/discover` answers
+  "method not found" and clients fall back to `initialize`).
+- **Sign-in:** OAuth 2.1, public clients only, PKCE `S256` required.
+  Without a valid token the server answers `401` with
+  `WWW-Authenticate: Bearer resource_metadata="…", scope="gohotel.read gohotel.write"`.
+  Discovery documents are served at the **site root** (the frontend forwards
+  `/.well-known/oauth-*` to the backend):
+  `/.well-known/oauth-protected-resource[/api/v1/mcp]` (RFC 9728) and
+  `/.well-known/oauth-authorization-server` (RFC 8414).
+  The authorization endpoint is the site page `/oauth/authorize` (the
+  employee must be signed in there and approves the connection).
+- **Tokens:** access token — 1 hour, valid only for the MCP endpoint (the
+  REST API rejects it); refresh token — rotates on every use (the previous
+  one stays valid for 60 s), the connection ends after 90 days without use.
+  On every MCP request the user, the hotel and the setting are re-read:
+  blocking the user, removing the connection or switching the setting off
+  takes effect at once.
+- **Setting (per branch, default off):** `settings.mcp = {enabled, write}`.
+  `write` allows changes; the employee still has to choose it on the
+  consent page, and the app must have asked for the `gohotel.write` scope.
+- **Tools:** `whoami`, `find_api`, `describe_api`, `api_get` (read-only);
+  `api_action` (listed only for connections with write access). They run on
+  the AI assistant layer: reads are limited to the assistant's readable
+  paths and role policy, changes to its action registry (no delete,
+  settings, employees or permissions); every call is an in-process API
+  request with the employee's current permissions, so branch scope, work
+  hours and shift rules apply as on the site. Identity-document fields are
+  always masked. Every `api_action` call is written to the audit log
+  (`MCP_ACTION`), as are connect (`MCP_CONNECT`) and disconnect (`MCP_REVOKE`).
+
+| Method | Path | Description |
+|---|---|---|
+| POST | `/mcp` | MCP server (Bearer MCP token). `401` + `WWW-Authenticate` — sign in again; `403` — connection exists but is not usable now (setting off, user or hotel blocked) |
+| POST | `/oauth/register` | Dynamic client registration (RFC 7591): `{client_name?, redirect_uris}` — `https` or loopback `http`, 1–10, no fragments. Response 201 `{client_id, …}`; no client secret |
+| POST | `/oauth/token` | Form-encoded. `grant_type=authorization_code` (`code`, `client_id`, `redirect_uri`, `code_verifier`) or `refresh_token` (`refresh_token`). Response `{access_token, token_type, expires_in, refresh_token, scope}`; errors `{error, error_description}` |
+| POST | `/mcp-connect/preview` | Auth: required. Body — the authorization request (`client_id`, `redirect_uri`, `response_type`, `code_challenge`, `code_challenge_method`, `state?`, `scope?`, `resource?`). Response `{client_name, redirect_host, staff, enabled, write}`; 422 `MCP_BAD_REQUEST` for an invalid request |
+| POST | `/mcp-connect/approve` | Same body + `write: bool`. Only hotel staff (ADMIN / EMPLOYEE): 403 `MCP_STAFF_ONLY`, `MCP_DISABLED`. Response `{redirect_to}` — the app's redirect URI with `code`, `state`, `iss` |
+| POST | `/mcp-connect/deny` | Same body. Response `{redirect_to}` with `error=access_denied` |
+| GET / PUT | `/mcp-connect/settings` | `{enabled, write, url, can_manage, can_see_all}`; PUT `{enabled, write}` — configurator / super admin only |
+| GET | `/mcp-connect/connections?scope=mine\|all` | Active connections: `{id, client_name, user_id, user_name, write, created_at, last_used_at}`; `all` — admin, configurator, super admin |
+| DELETE | `/mcp-connect/connections/{id}` | Disconnect: own connection, or any in the hotel for admin / configurator. 204 |
+
+---
+
 ### Notifications
 
 **GET /notifications**

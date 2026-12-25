@@ -14,6 +14,10 @@ class AppSettings(BaseSettings):
     SECRET_KEY: str = "change-me-to-a-long-random-string-at-least-64-chars"
     HOST: str = "0.0.0.0"
     PORT: int = 8000
+    # Saytning ommaviy manzili — MCP ulanishi va OAuth shu manzil ostida
+    # e'lon qilinadi (tashqi AI ilovalar shu yerga keladi). Lokal sinovda
+    # .env orqali o'zgartiriladi.
+    PUBLIC_URL: str = "https://gohotels.uz"
 
 
 class DatabaseSettings(BaseSettings):

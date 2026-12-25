@@ -159,4 +159,22 @@ async def health_check():
     return payload
 
 
+# MCP ulanishi uchun OAuth manzillari (RFC 8414, RFC 9728). Tashqi AI ilova
+# ularni saytning ILDIZIDAN qidiradi — sayt (frontend) bu yo'llarni shu
+# yerga uzatadi. Mazmuni: services/mcp_oauth.py
+@app.get("/.well-known/oauth-authorization-server", include_in_schema=False)
+async def oauth_authorization_server():
+    from app.application.services import mcp_oauth
+
+    return mcp_oauth.authorization_server_metadata()
+
+
+@app.get("/.well-known/oauth-protected-resource", include_in_schema=False)
+@app.get("/.well-known/oauth-protected-resource/api/v1/mcp", include_in_schema=False)
+async def oauth_protected_resource():
+    from app.application.services import mcp_oauth
+
+    return mcp_oauth.protected_resource_metadata()
+
+
 app.include_router(api_router)
