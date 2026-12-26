@@ -422,8 +422,17 @@ bo'lardi, 0.42+ "aniq emas" nomzod esa panelda mehmon nomi bilan chiqardi.
 Endi (`guest_face_service.decide`) "tanilgan" uchun hamma shart birga kerak:
 
 - ball ≥ 0.60 va boshqa mehmondan margin ≥ 0.10;
-- **statistik ustunlik** — eng yaxshi ball qolgan nomzodlar taqsimotidan
-  ≥ 2.5σ yuqori (indeksda ≥ 8 boshqa shablon bo'lsa);
+- **statistik ustunlik (kalibrlangan)** — eng yaxshi ball begonalar
+  taqsimotidan talab qilingan sigma qadar yuqori. Taqsimot har kadr va har
+  shablon uchun alohida o'lchanadi (boshqa mehmonlar shablonlari + so'nggi
+  ko'rinishlardan "begonalar namunasi"), talab esa baza hajmi bilan o'sadi
+  (`required_z`): 20 shablonda 3.9σ, 500 da 4.6σ, 10 000 da 5.2σ. Shu
+  mehmonxonada biriktirilgan mehmon faqat shu mehmonxona shablonlari bilan
+  hisoblanadi, boshqa joyda biriktirilgani — butun tizim bilan;
+- **bron konteksti** — kamera filialida faol broni (asosiy mehmon yoki
+  hamroh) yo'q mehmon yana +1σ talab qiladi;
+- avtomatik o'rganilgan ko'rinish orqali tanishda xodim tasdiqlagan shablon
+  ham ≥ 0.50 berishi shart;
 - **kadrlar konsensusi** — epizod kadrlarining ≥ 60% i o'sha mehmonni
   ko'rsatsin (o'rtacha shablon ikki odamdan yig'ilgan bo'lishi mumkin);
 - shablon izchil (cohesion) va kadr sifati yetarli (yuz ≥ 72 px, sifat ≥ 0.45).
@@ -431,7 +440,20 @@ Endi (`guest_face_service.decide`) "tanilgan" uchun hamma shart birga kerak:
 Bajarilmasa — ko'pi bilan "aniq emas": mehmonga YOZILMAYDI (`guest_id`
 bo'sh, nomzod `matched_profile_id` da), "tanilmagan yuzlar" ichida
 `candidate_name` bilan chiqadi, xodim tasdiqlaydi yoki to'g'ri mehmonga
-biriktiradi. Avtomatik o'rganish faqat ball ≥ 0.72 va sifatli kadrdan.
+biriktiradi. Talabdan 1σ dan ko'proq past nomzod umuman ko'rsatilmaydi.
+
+Avtomatik o'rganish (`learn_from_match`) faqat: yangi ko'rinish XODIM
+TASDIQLAGAN shablonga ≥ 0.80 o'xshasa (o'rganilgan ko'rinishga o'xshash
+yetarli emas — zanjir yo'q), statistik ustunlik tanishdagidan +1σ, mehmon
+shu filialda faol bronda va unda ko'pi bilan 3 ta o'rganilgan ko'rinish
+bo'lsa. Shu qoidaga to'g'ri kelmaydigan eski o'rganilgan ko'rinishlar
+tanishda hisobga olinmaydi (`supported_rows`) — bazadan o'chirilmaydi,
+xodim biriktirganlariga tegilmaydi.
+
+O'lchov (2026-12, haqiqiy kamera kadrlari, begonalar): eski qoida 100–300
+shablonli bazada begonalarning ~0.4% ini "tanilgan", 9–18% ini nomzod deb
+chiqargan; yangi qoida ~10 000 sinovda birortasini ham tanimadi, nomzod
+0.2–1.3%.
 
 Qo'shimcha himoyalar: **"Bu u emas"** (`POST /vision/sightings/{id}/reject`)
 — moslik bekor, shu epizoddan o'rganilgan (va avtomatik o'rganilgan mos)

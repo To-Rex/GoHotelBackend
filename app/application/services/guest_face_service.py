@@ -31,6 +31,14 @@ Uch qaror bu faylning shaklini belgilaydi:
    javob "aniq emas" bo'ladi, "u" emas. Sifatsiz kadr (kichik yuz, past
    sifat, aralash epizod) umuman "tanilgan" bo'la olmaydi.
 
+   Statistik ustunlik **kalibrlangan**: qat'iy "0.60" haqiqiy kameralarda
+   yetarli emas. O'lchov (2026-12): toza suratlarda ikki begona odam 0.60
+   dan oshishi milliondan bir, haqiqiy kamera kadrlarida esa yigirma
+   mingdan bir — va baza qancha katta bo'lsa, shuncha ko'p urinish. Shuning
+   uchun eng yaxshi ball har kadrning O'Z begonalar taqsimotiga nisbatan
+   sigma bilan o'lchanadi (``_null_stats``) va talab baza hajmiga qarab
+   o'sadi (``required_z``): 20 shablonda ~3.9 sigma, 10 000 da ~5.2 sigma.
+
 3. **Klasterlash — server tomonda ham.** Agent 10 kadrdan shablon yasab
    yuboradi; lekin bir nechta ko'rinishdan qo'lda profil yig'ilganda ham
    xuddi shu mantiq kerak, shuning uchun u shu yerda ham turadi.
@@ -41,13 +49,15 @@ import base64
 import logging
 import struct
 import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from statistics import NormalDist
 from typing import Iterable, Sequence
 from uuid import UUID
 
 import numpy as np
-from sqlalchemy import select
+from sqlalchemy import event, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.infrastructure.database.models.guest import Guest
@@ -86,11 +96,51 @@ SAMPLE_THRESHOLD = 0.55
 #: Namunalarning kamida shuncha ulushi o'sha mehmonni ko'rsatishi kerak.
 SAMPLE_CONSENSUS = 0.6
 
-#: Statistik ustunlik: eng yaxshi ball qolgan (boshqa mehmon) nomzodlarning
-#: o'rtachasidan kamida shuncha standart og'ish yuqori bo'lsin. Indeksda
-#: shuncha boshqa shablon bo'lmasa shart tekshirilmaydi (taqsimot yo'q).
-OUTLIER_Z = 2.5
-OUTLIER_MIN_OTHERS = 8
+#: Statistik ustunlik byudjeti: bitta BEGONA odam o'tganda uni kimdir deb
+#: "tanish" ehtimoli (har pog'ona uchun). Talab qilinadigan sigma shundan va
+#: nomzodlar sonidan kelib chiqadi (``required_z``) — baza o'n barobar o'ssa
+#: ham xato soni o'smaydi, talab o'sadi.
+FALSE_MATCH_BUDGET = 1e-3
+
+#: Kadrning "begonalar taqsimoti"ni o'lchash uchun kerakli ball soni.
+#: ``NULL_FEW_SCORES`` dan kam bo'lsa (yangi mehmonxona, hali hech kim
+#: ko'rinmagan) haqiqiy kameralarda o'lchangan qiymatlar olinadi;
+#: ``NULL_MIN_SCORES`` gacha — ikkalasidan qat'iyrog'i.
+NULL_FEW_SCORES = 8
+NULL_MIN_SCORES = 30
+PRIOR_NULL_MEAN = 0.11
+PRIOR_NULL_SD = 0.13
+#: Juda "tor" taqsimot z ni sun'iy shishiradi — pastki chegara.
+MIN_NULL_SD = 0.07
+
+#: "Tasdiqlang" nomzodi uchun talab shuncha sigma yumshoqroq. Undan ham past
+#: bo'lsa nomzod ko'rsatilmaydi: katta bazada 0.50 dan oshadigan tasodifiy
+#: "o'xshash" deyarli har begonaga topiladi va panelni to'ldiradi.
+REVIEW_Z_SLACK = 1.0
+
+#: Avtomatik o'rganilgan ko'rinish orqali tanishda ham xodim tasdiqlagan
+#: shablon shu ballni berishi shart — o'rganilgan ko'rinishlar zanjiri
+#: mehmonni asta-sekin boshqa odamga "ko'chirib" yubormasin.
+ANCHOR_SUPPORT = 0.50
+
+#: Kamera filialida faol broni YO'Q mehmon uchun qo'shimcha talab (sigma).
+#: Lobbidagi odam aynan hozir turgan/kutilayotgan mehmon bo'lishi ehtimoli
+#: bazadagi istalgan sobiq mehmon bo'lishidan ancha yuqori.
+OUT_OF_HOUSE_Z_EXTRA = 1.0
+
+#: Begonalar namunasi (so'nggi ko'rinishlardan): nechta ko'rib chiqiladi,
+#: nechta saqlanadi va bir odamning takrorlari qaysi o'xshashlikdan
+#: boshlab tashlanadi.
+COHORT_SCAN = 3000
+COHORT_SIZE = 1000
+COHORT_DEDUP = 0.50
+
+#: Indeks shuncha soniyada bir bazaga solishtiriladi: boshqa jarayon
+#: (bir nechta worker) yoki o'tkazib yuborilgan o'zgarish o'zi tuzaladi.
+INDEX_RECHECK_SECONDS = 60
+#: Begonalar namunasi shuncha soniyada bir yangilanadi — ko'rinishlar bazada
+#: muddati bilan o'chadi, xotiradagi nusxa ham ulardan uzoq yashamasin.
+COHORT_REFRESH_SECONDS = 1800
 
 #: Kadr sifati darvozasi. Bundan kichik yuz (112x112 kirishga kattalashtirish
 #: kamera ko'rmagan tafsilotni "ixtiro" qiladi) yoki past sifat ballidan
@@ -103,10 +153,18 @@ MIN_RECOGNITION_QUALITY = 0.45
 #: shablonlar aniqlikni pasaytiradi.
 MAX_PROFILES_PER_GUEST = 6
 
-#: Shablonni avtomatik yangilash chegarasi: shu balldan yuqori moslikda yangi
-#: ko'rinish qo'shiladi (soch turmagi, ko'zoynak, yorug'lik o'zgarishi).
-#: Chegara ataylab yuqori — shubhali moslikdan o'rganish xatoni mustahkamlaydi.
-ADAPTIVE_LEARN_THRESHOLD = 0.72
+#: Shablonni avtomatik yangilash chegarasi: yangi ko'rinish XODIM TASDIQLAGAN
+#: shablonga shu balldan yuqori o'xshasa qo'shiladi (soch turmagi, ko'zoynak,
+#: yorug'lik o'zgarishi). Ilgari 0.72 edi va istalgan (o'rganilgan ham)
+#: shablonga nisbatan o'lchanardi: bir marta 0.72 dan oshgan begona mehmonning
+#: "yangi ko'rinishi" bo'lib qolar, keyin har safar 0.9+ bilan "tanilar" va
+#: o'zidan yana o'rgatardi — "boshqa odamni ko'rsatyapti"ning doimiy sababi.
+ADAPTIVE_LEARN_THRESHOLD = 0.80
+#: O'rganish uchun statistik ustunlik tanishdagidan shuncha sigma qat'iyroq.
+LEARN_Z_EXTRA = 1.0
+#: Bir mehmonda avtomatik o'rganilgan ko'rinishlar chegarasi — qolgan joy
+#: xodim biriktirganlari uchun.
+MAX_LEARNED_PER_GUEST = 3
 
 #: Klaster a'zoligi chegarasi: bitta epizoddagi kadrlar bir-biriga shundan
 #: yuqori o'xshash bo'lishi kerak. Bitta odamning ketma-ket kadrlari odatda
@@ -369,6 +427,21 @@ def group_cohesion(vectors: Sequence[np.ndarray], members: Sequence[int]) -> flo
 # ---------------------------------------------------------------------------
 
 
+def _codes(values: Sequence[object]) -> np.ndarray:
+    """UUID'lar ro'yxatini butun sonli kodlarga aylantiradi.
+
+    Obyektlar massivini ``==`` bilan solishtirish har element uchun Python
+    chaqiruvi — 100 000 shablonda har qidiruvga o'nlab millisekund. Butun
+    sonlar esa bitta vektor amali.
+    """
+    seen: dict[object, int] = {}
+    return np.fromiter(
+        (seen.setdefault(value, len(seen)) for value in values),
+        dtype=np.int32,
+        count=len(values),
+    )
+
+
 @dataclass(slots=True)
 class _FaceIndex:
     """Tizimdagi barcha mehmonlarning yuz shablonlari — bitta matritsada."""
@@ -378,6 +451,35 @@ class _FaceIndex:
     profile_ids: list[UUID]     # (N,) profil UUID'lari
     version: int
     built_at: datetime
+    hotel_ids: np.ndarray | None = None
+    """(N,) shablon QAYERDA biriktirilgan — pog'ona uchun (``_pool``)."""
+    anchors: np.ndarray | None = None
+    """(N,) bool: xodim tasdiqlagan shablon (avtomatik o'rganilgan emas)."""
+    cohort: np.ndarray | None = None
+    """(K, 128) begonalar namunasi — so'nggi ko'rinishlardan (``_load_cohort``)."""
+    signature: tuple | None = None
+    """Bazadagi holat belgisi (soni, oxirgi yozuv) — davriy solishtirish uchun."""
+    guest_codes: np.ndarray | None = None
+    hotel_codes: np.ndarray | None = None
+    hotel_code_of: dict | None = None
+    checked_at: float = 0.0
+    cohort_at: float = 0.0
+
+    def __post_init__(self) -> None:
+        count = len(self.profile_ids)
+        if self.guest_codes is None:
+            self.guest_codes = _codes(list(self.guest_ids))
+        if self.anchors is None:
+            self.anchors = np.ones(count, dtype=bool)
+        if self.hotel_ids is not None and self.hotel_codes is None:
+            self.hotel_code_of = {}
+            self.hotel_codes = np.fromiter(
+                (self.hotel_code_of.setdefault(h, len(self.hotel_code_of)) for h in self.hotel_ids),
+                dtype=np.int32,
+                count=count,
+            )
+        if self.cohort is None:
+            self.cohort = np.zeros((0, EMBEDDING_DIM), dtype=np.float32)
 
     @property
     def size(self) -> int:
@@ -392,15 +494,30 @@ _index: _FaceIndex | None = None
 _version: int = 0
 
 
-def invalidate_index() -> None:
+def _bump() -> None:
+    global _version
+    with _index_lock:
+        _version += 1
+
+
+def invalidate_index(session: AsyncSession | None = None) -> None:
     """Shablon qo'shilgan/o'chirilganda indeksni eskirgan deb belgilaydi.
 
     Indeks darhol qayta qurilmaydi — keyingi qidiruvda quriladi. Bu bir necha
     profilni ketma-ket o'chirishda indeksni har safar qayta yig'ishdan saqlaydi.
+
+    ``session`` berilsa, tranzaksiya TUGAGANDA yana bir marta belgilanadi.
+    Busiz poyga bor edi: o'zgarish hali commit bo'lmagan paytda boshqa
+    so'rov (kamera har soniyada yuboradi) indeksni eski holatda qayta qurib,
+    "yangi" deb saqlab qo'yardi — "bu u emas" bosilgan shablon xotirada
+    yashab, o'sha odamni yana tanib turardi.
     """
-    global _version
-    with _index_lock:
-        _version += 1
+    _bump()
+    sync_session = getattr(session, "sync_session", None)
+    if sync_session is None:
+        return
+    for name in ("after_commit", "after_rollback"):
+        event.listen(sync_session, name, lambda *_: _bump(), once=True)
 
 
 def index_stats() -> dict[str, object]:
@@ -413,6 +530,7 @@ def index_stats() -> dict[str, object]:
     return {
         "loaded": True,
         "profiles": index.size,
+        "cohort": int(index.cohort.shape[0]),
         "version": index.version,
         "stale": index.version != version,
         "built_at": index.built_at.isoformat(),
@@ -424,12 +542,15 @@ def index_statement():
 
     Mehmonxona yoki filial sharti ataylab yo'q: mehmonlar bazasi umumiy va
     yuz ham mehmonning o'zinikidir, u ro'yxatdan o'tgan joyniki emas.
+    ``hotel_id`` faqat ustun sifatida olinadi (pog'ona uchun).
     """
     return (
         select(
             GuestFaceProfile.id,
             GuestFaceProfile.guest_id,
             GuestFaceProfile.embedding,
+            GuestFaceProfile.hotel_id,
+            GuestFaceProfile.source,
         )
         .join(Guest, Guest.id == GuestFaceProfile.guest_id)
         .where(
@@ -440,40 +561,132 @@ def index_statement():
     )
 
 
+def signature_statement():
+    """Bazadagi shablonlar holatining arzon belgisi (soni + oxirgi yozuv)."""
+    return select(func.count(GuestFaceProfile.id), func.max(GuestFaceProfile.created_at))
+
+
+def cohort_statement():
+    """Begonalar namunasi uchun so'nggi sifatli ko'rinishlar (hamma joydan)."""
+    from app.infrastructure.database.models.face_sighting import FaceSighting
+    from app.infrastructure.tenant.branch_scope import ALL_BRANCHES
+
+    return (
+        select(FaceSighting.embedding)
+        .where(
+            FaceSighting.embedding.is_not(None),
+            FaceSighting.quality_score >= MIN_RECOGNITION_QUALITY,
+        )
+        .order_by(FaceSighting.seen_at.desc())
+        .limit(COHORT_SCAN)
+        .execution_options(**{ALL_BRANCHES: True})
+    )
+
+
+def build_cohort(vectors: Sequence[np.ndarray]) -> np.ndarray:
+    """Ko'rinishlardan "har xil odamlar" namunasini tanlaydi.
+
+    Kamera oldidan eng ko'p o'tadigan — xodimlar va shu kunlarda turgan
+    mehmonlar; ular namunani to'ldirib yubormasligi uchun allaqachon
+    tanlanganga ``COHORT_DEDUP`` dan yaqin vektor tashlanadi.
+    """
+    chosen = np.zeros((COHORT_SIZE, EMBEDDING_DIM), dtype=np.float32)
+    count = 0
+    for vector in vectors:
+        if count and float((chosen[:count] @ vector).max()) >= COHORT_DEDUP:
+            continue
+        chosen[count] = vector
+        count += 1
+        if count == COHORT_SIZE:
+            break
+    return chosen[:count]
+
+
+def _unpack_many(blobs: Sequence[bytes | memoryview | None]) -> tuple[np.ndarray, np.ndarray]:
+    """Ko'p vektorni bir amalda ochadi; ``(matritsa, yaroqli qatorlar niqobi)``."""
+    size = EMBEDDING_DIM * 4
+    valid = np.fromiter(
+        (blob is not None and len(blob) == size for blob in blobs), dtype=bool, count=len(blobs)
+    )
+    data = b"".join(bytes(blob) for blob, ok in zip(blobs, valid) if ok)
+    matrix = np.frombuffer(data, dtype="<f4").astype(np.float32).reshape(-1, EMBEDDING_DIM)
+    return matrix, valid
+
+
+def supported_rows(guest_codes: np.ndarray, anchors: np.ndarray, matrix: np.ndarray) -> np.ndarray:
+    """Qaysi shablonlar tanishda qatnashadi (bool niqob).
+
+    Xodim tasdiqlaganlari — hammasi. Avtomatik o'rganilgan ko'rinish esa
+    faqat shu mehmonning xodim tasdiqlagan shabloniga
+    ``ADAPTIVE_LEARN_THRESHOLD`` dan yuqori o'xshasa — hozirgi o'rganish
+    qoidasining o'zi. Eski (yumshoq) qoida bilan yozilgan, jumladan zanjir
+    bo'lib o'rganilgan begona yuzlar shu yerda chetda qoladi. Bazadan hech
+    narsa o'chirilmaydi: ko'rinish faqat hisobga olinmaydi.
+    """
+    keep = anchors.copy()
+    verified: dict[int, list[int]] = {}
+    for row in np.flatnonzero(anchors):
+        verified.setdefault(int(guest_codes[row]), []).append(int(row))
+    for row in np.flatnonzero(~anchors):
+        rows = verified.get(int(guest_codes[row]))
+        keep[row] = bool(rows) and (
+            float((matrix[rows] @ matrix[row]).max()) >= ADAPTIVE_LEARN_THRESHOLD
+        )
+    return keep
+
+
+async def _load_cohort(session: AsyncSession) -> np.ndarray:
+    rows = (await session.execute(cohort_statement())).all()
+    matrix, _ = _unpack_many([row[0] for row in rows])
+    return build_cohort(matrix)
+
+
 async def get_index(session: AsyncSession) -> _FaceIndex:
     """Umumiy indeksni qaytaradi, kerak bo'lsa qayta quradi."""
     global _index
     with _index_lock:
         current_version = _version
         cached = _index
-        if cached is not None and cached.version == current_version:
+    if cached is not None and cached.version == current_version:
+        if time.monotonic() - cached.checked_at < INDEX_RECHECK_SECONDS:
+            return cached
+        # Davriy tekshiruv: bazadagi holat o'zgarmagan bo'lsa shu indeks qoladi.
+        cached.checked_at = time.monotonic()
+        if cached.signature is None or await _signature(session) == cached.signature:
+            if cached.checked_at - cached.cohort_at >= COHORT_REFRESH_SECONDS:
+                cached.cohort_at = cached.checked_at
+                cached.cohort = await _load_cohort(session)
             return cached
 
+    signature = await _signature(session)
     rows = (await session.execute(index_statement())).all()
+    matrix, valid = _unpack_many([row[2] for row in rows])
+    if not valid.all():
+        logger.warning("Buzuq yuz profillari indeksdan chetlatildi: %d ta", int((~valid).sum()))
+    rows = [row for row, ok in zip(rows, valid) if ok]
 
-    vectors: list[np.ndarray] = []
-    guest_ids: list[UUID] = []
-    profile_ids: list[UUID] = []
-    for profile_id, guest_id, blob in rows:
-        vec = unpack_embedding(blob)
-        if vec is None:
-            logger.warning("Yuz profili %s buzuq — indeksdan chetlatildi", profile_id)
-            continue
-        vectors.append(vec)
-        guest_ids.append(guest_id)
-        profile_ids.append(profile_id)
-
-    if vectors:
-        matrix = np.vstack(vectors).astype(np.float32, copy=False)
-    else:
-        matrix = np.zeros((0, EMBEDDING_DIM), dtype=np.float32)
+    anchors = np.fromiter((row[4] != "vision" for row in rows), dtype=bool, count=len(rows))
+    keep = supported_rows(_codes([row[1] for row in rows]), anchors, matrix)
+    if not keep.all():
+        logger.info(
+            "Tayanchsiz o'rganilgan yuz ko'rinishlari tanishda hisobga olinmaydi: %d ta",
+            int((~keep).sum()),
+        )
+        matrix, anchors = matrix[keep], anchors[keep]
+        rows = [row for row, ok in zip(rows, keep) if ok]
 
     index = _FaceIndex(
         matrix=matrix,
-        guest_ids=np.array(guest_ids, dtype=object),
-        profile_ids=profile_ids,
+        guest_ids=np.array([row[1] for row in rows], dtype=object),
+        profile_ids=[row[0] for row in rows],
         version=current_version,
         built_at=datetime.now(timezone.utc),
+        hotel_ids=np.array([row[3] for row in rows], dtype=object),
+        anchors=anchors,
+        cohort=await _load_cohort(session),
+        signature=signature,
+        checked_at=time.monotonic(),
+        cohort_at=time.monotonic(),
     )
     with _index_lock:
         # Qurish davomida yana o'zgargan bo'lsa keshlamaymiz: keyingi qidiruv
@@ -481,8 +694,16 @@ async def get_index(session: AsyncSession) -> _FaceIndex:
         # kelardi.
         if _version == current_version:
             _index = index
-    logger.debug("Yuz indeksi qurildi (butun tizim): shablon=%d", index.size)
+    logger.debug(
+        "Yuz indeksi qurildi (butun tizim): shablon=%d, begonalar namunasi=%d",
+        index.size, int(index.cohort.shape[0]),
+    )
     return index
+
+
+async def _signature(session: AsyncSession) -> tuple | None:
+    row = (await session.execute(signature_statement())).first()
+    return tuple(row) if row is not None else None
 
 
 # ---------------------------------------------------------------------------
@@ -506,9 +727,15 @@ class SearchResult:
     """Indeksdagi shablonlar soni — natijani talqin qilishda kerak."""
     reason: str = ""
     """Nega "tanilgan" bo'lmadi (diagnostika, panel): ``threshold`` |
-    ``margin`` | ``consensus`` | ``outlier`` | ``quality`` | ``cohesion``."""
+    ``margin`` | ``consensus`` | ``outlier`` | ``anchor`` | ``context`` |
+    ``quality`` | ``cohesion``."""
     outlier_z: float = 0.0
-    """Eng yaxshi ball boshqa nomzodlar taqsimotidan necha sigma yuqori."""
+    """Eng yaxshi ball begonalar taqsimotidan necha sigma yuqori (kadr va
+    shablon tomonidan o'lchanganining kichigi)."""
+    required_z: float = 0.0
+    """Shu nomzodlar soni uchun talab qilingan sigma (``required_z``)."""
+    anchor_score: float = 0.0
+    """Shu mehmonning XODIM TASDIQLAGAN shablonlari bergan eng yaxshi ball."""
 
     @property
     def is_match(self) -> bool:
@@ -528,6 +755,8 @@ class SearchResult:
             candidates=self.candidates,
             reason=reason,
             outlier_z=self.outlier_z,
+            required_z=self.required_z,
+            anchor_score=self.anchor_score,
         )
 
 
@@ -536,13 +765,81 @@ class SearchResult:
 #: shuning uchun ``MAX_PROFILES_PER_GUEST`` dan sezilarli katta.
 _TOP_K = 32
 
+_NORMAL = NormalDist()
 
-def search_index(index: _FaceIndex, vector: np.ndarray) -> SearchResult:
+
+def required_z(pool: int) -> float:
+    """``pool`` ta nomzod ichidan qidirilganda talab qilinadigan sigma.
+
+    Har nomzod — begonaning tasodifan mos kelishi uchun yana bir imkoniyat,
+    shuning uchun bitta juftlikka ruxsat etilgan xato ``FALSE_MATCH_BUDGET /
+    pool``: 20 nomzodda 3.9, 500 da 4.6, 10 000 da 5.2, 1 000 000 da 6.0 sigma.
+    """
+    return _NORMAL.inv_cdf(1.0 - FALSE_MATCH_BUDGET / max(int(pool), 1))
+
+
+def _null_stats(scores: np.ndarray) -> tuple[float, float]:
+    """Begonalar ballari taqsimotining markazi va kengligi (chidamli usulda).
+
+    Median va MAD: namunaga o'sha odamning o'zi (oldingi ko'rinishlari)
+    aralashsa ham natija deyarli o'zgarmaydi. Kichik namunada ikkala qiymat
+    ham ishonch oralig'ining yuqori chegarasiga suriladi — taqsimotni tor
+    deb adashish z ni shishiradi, bu esa aynan begonani "tanish" degani.
+    """
+    count = int(scores.size)
+    if count < NULL_FEW_SCORES:
+        return PRIOR_NULL_MEAN, PRIOR_NULL_SD
+    center = float(np.median(scores))
+    spread = max(1.4826 * float(np.median(np.abs(scores - center))), MIN_NULL_SD)
+    root = float(np.sqrt(count))
+    # Bir standart xato yuqoriga: medianniki 1.25*s/sqrt(n), MAD-sigmaniki 0.8*s/sqrt(n)
+    center, spread = center + 1.25 * spread / root, spread * (1.0 + 0.8 / root)
+    if count < NULL_MIN_SCORES:
+        return max(center, PRIOR_NULL_MEAN), max(spread, PRIOR_NULL_SD)
+    return center, spread
+
+
+def _z_against_strangers(index: _FaceIndex, vector: np.ndarray, scores: np.ndarray,
+                         own: np.ndarray, value: float) -> float:
+    """``value`` shu vektorning begonalarga bergan ballaridan necha sigma yuqori.
+
+    Begonalar — boshqa mehmonlarning shablonlari va so'nggi ko'rinishlar
+    namunasi. Xira yoki yon tomondan olingan yuz hammaga birdek yuqori ball
+    beradi: uning taqsimoti yuqoriga suriladi va z kichrayadi.
+    """
+    others = scores[~own]
+    if index.cohort.shape[0]:
+        others = np.concatenate((others, index.cohort @ vector))
+    center, spread = _null_stats(others)
+    return (value - center) / spread
+
+
+def _pool(index: _FaceIndex, own: np.ndarray, hotel_id: UUID | None) -> int:
+    """Nomzodlar soni — mehmon qaysi pog'onada ekaniga qarab.
+
+    Shu mehmonxonada biriktirilgan mehmon faqat shu mehmonxona shablonlari
+    bilan "raqobatlashadi"; boshqa joydagisi — butun tizim bilan. Shu tufayli
+    tizimga yuzlab mehmonxona qo'shilsa ham har birining o'z mehmonlarini
+    tanishi qiyinlashmaydi, begona mehmonxona mehmoni esa kuchliroq dalil
+    bilangina taniladi.
+    """
+    if hotel_id is None or index.hotel_codes is None:
+        return index.size
+    code = index.hotel_code_of.get(hotel_id)
+    if code is None:
+        return index.size
+    local = index.hotel_codes == code
+    return int(local.sum()) if bool(local[own].any()) else index.size
+
+
+def search_index(
+    index: _FaceIndex, vector: np.ndarray, *, hotel_id: UUID | None = None
+) -> SearchResult:
     """Vektorni indeksdagi barcha shablonlar bilan solishtiradi.
 
-    Butun qidiruv — bitta matritsa-vektor ko'paytmasi. N=10 000 uchun bu
-    1.28M ko'paytirish, ya'ni ~1 ms; bu yerda hech qanday optimallashtirishga
-    ehtiyoj yo'q va ``pgvector`` faqat yuz minglab shablonda kerak bo'ladi.
+    Qidiruv — matritsa-vektor ko'paytmasi (N=100 000 uchun ~5 ms); nomzod
+    topilsa, uning shabloni uchun yana bitta. ``pgvector`` faqat millionlab
+    shablonda kerak bo'ladi. ``hotel_id`` — kamera qaysi mehmonxonaniki.
     """
     empty = SearchResult(
         status="unknown", guest_id=None, profile_id=None,
@@ -565,36 +862,43 @@ def search_index(index: _FaceIndex, vector: np.ndarray) -> SearchResult:
     best = int(top[0])
     best_score = float(scores[best])
     best_guest = index.guest_ids[best]
+    own = index.guest_codes == index.guest_codes[best]
 
     # Margin BOSHQA mehmonga nisbatan o'lchanadi: bitta mehmonning oltita
     # shabloni tabiiy ravishda yuqori ball beradi va ular raqobatchi emas.
     runner_up = 0.0
     for idx in top[1:]:
-        if index.guest_ids[int(idx)] != best_guest:
+        if not own[int(idx)]:
             runner_up = float(scores[int(idx)])
             break
     margin = best_score - runner_up
 
-    # Statistik ustunlik: eng yaxshi ball BOSHQA mehmonlar ballari
-    # taqsimotidan necha sigma yuqori. Haqiqiy moslikda bu 4-10 sigma;
-    # kichik/xira yuzda esa hamma ball bir-biriga yaqin (0.5-0.6) va eng
-    # yaxshisi ham 1-2 sigma ichida qoladi — demak u tasodif.
-    others_mask = index.guest_ids != best_guest
-    others = scores[others_mask]
+    need = required_z(_pool(index, own, hotel_id))
     z = 0.0
-    if others.size >= OUTLIER_MIN_OTHERS:
-        spread = float(others.std())
-        z = (best_score - float(others.mean())) / spread if spread > 1e-6 else float("inf")
+    anchor_score = 0.0
+    if best_score >= REVIEW_THRESHOLD:
+        # Statistik ustunlik ikki tomondan: KADR begonalarga odatda qancha
+        # ball beradi va SHABLON begonalarga odatda qancha ball beradi.
+        # Ikkalasidan ham ajralib turgan ballgina tasodif emas.
+        template = index.matrix[best]
+        z = min(
+            _z_against_strangers(index, query, scores, own, best_score),
+            _z_against_strangers(index, template, index.matrix @ template, own, best_score),
+        )
+        supported = own & index.anchors
+        anchor_score = float(scores[supported].max()) if bool(supported.any()) else 0.0
 
     reason = ""
-    if best_score < REVIEW_THRESHOLD:
+    if best_score < REVIEW_THRESHOLD or z < need - REVIEW_Z_SLACK:
         status = "unknown"
     elif best_score < MATCH_THRESHOLD:
         status, reason = "uncertain", "threshold"
     elif margin < MATCH_MARGIN:
         status, reason = "uncertain", "margin"
-    elif others.size >= OUTLIER_MIN_OTHERS and z < OUTLIER_Z:
+    elif z < need:
         status, reason = "uncertain", "outlier"
+    elif anchor_score < ANCHOR_SUPPORT:
+        status, reason = "uncertain", "anchor"
     else:
         status = "recognized"
 
@@ -606,7 +910,9 @@ def search_index(index: _FaceIndex, vector: np.ndarray) -> SearchResult:
         margin=round(margin, 4),
         candidates=index.size,
         reason=reason,
-        outlier_z=round(z, 2) if np.isfinite(z) else 99.0,
+        outlier_z=round(z, 2),
+        required_z=round(need, 2),
+        anchor_score=round(anchor_score, 4),
     )
 
 
@@ -618,20 +924,17 @@ def sample_consensus(index: _FaceIndex, guest_id, samples: Sequence[np.ndarray])
     O'rtacha shablon ikki odamning kadrlaridan yig'ilsa ham chegaradan
     oshishi mumkin — kadrlar alohida tekshirilganda bu ochiladi.
     """
-    if index.size == 0 or not samples:
+    vectors = [l2_normalize(sample) for sample in samples]
+    vectors = [vec for vec in vectors if vec.size == EMBEDDING_DIM]
+    if index.size == 0 or not vectors:
         return 0, 0
-    agree = 0
-    total = 0
-    for sample in samples:
-        vec = l2_normalize(sample)
-        if vec.size != EMBEDDING_DIM:
-            continue
-        total += 1
-        scores = index.matrix @ vec
-        top = int(np.argmax(scores))
-        if index.guest_ids[top] == guest_id and float(scores[top]) >= SAMPLE_THRESHOLD:
-            agree += 1
-    return agree, total
+    scores = index.matrix @ np.vstack(vectors).T  # barcha kadrlar bitta amalda
+    top = scores.argmax(axis=0)
+    agree = sum(
+        index.guest_ids[row] == guest_id and float(scores[row, column]) >= SAMPLE_THRESHOLD
+        for column, row in enumerate(top)
+    )
+    return int(agree), len(vectors)
 
 
 def decide(
@@ -641,6 +944,7 @@ def decide(
     *,
     quality: float | None = None,
     face_pixels: int | None = None,
+    hotel_id: UUID | None = None,
 ) -> SearchResult:
     """To'liq qaror: qidiruv + konsensus + sifat darvozasi.
 
@@ -650,7 +954,7 @@ def decide(
     tasdiqlashi mumkin. Hech bir bosqich "aniq emas"ni "tanilgan"ga
     ko'tarmaydi.
     """
-    result = search_index(index, template.vector)
+    result = search_index(index, template.vector, hotel_id=hotel_id)
     if not result.is_match:
         return result
 
@@ -689,10 +993,19 @@ async def identify_episode(
     *,
     quality: float | None = None,
     face_pixels: int | None = None,
+    camera_hotel_id: UUID | None = None,
 ) -> SearchResult:
-    """Kamera epizodi bo'yicha to'liq qaror (``decide``)."""
+    """Kamera epizodi bo'yicha to'liq qaror (``decide``).
+
+    ``camera_hotel_id`` — kamera qaysi mehmonxonada: mehmon hamma joyda
+    taniladi, lekin boshqa mehmonxonada biriktirilgani kuchliroq dalil
+    talab qiladi (``_pool``).
+    """
     index = await get_index(session)
-    return decide(index, template, samples, quality=quality, face_pixels=face_pixels)
+    return decide(
+        index, template, samples,
+        quality=quality, face_pixels=face_pixels, hotel_id=camera_hotel_id,
+    )
 
 
 async def conflicting_guest(
@@ -745,10 +1058,11 @@ async def enroll(
 ) -> GuestFaceProfile:
     """Mehmonga yangi yuz shabloni biriktiradi.
 
-    ``hotel_id`` — qayerda biriktirilgani (ma'lumot uchun); shablon
-    hamma mehmonxonada taniydi. Chegaradan oshsa eng eski shablon
-    o'chiriladi — mehmonning tashqi ko'rinishi vaqt bilan o'zgaradi va yangi
-    ko'rinishlar foydaliroq.
+    ``hotel_id`` — qayerda biriktirilgani; shablon hamma mehmonxonada
+    taniydi. Chegaradan oshsa avval eng eski AVTOMATIK o'rganilgan ko'rinish
+    o'chiriladi, ular tugasagina xodim biriktirgan eng eskisi: xodim
+    tasdiqlagan shablon — mehmonning yagona ishonchli tayanchi, uni
+    o'rganilgan ko'rinish siqib chiqarmasligi kerak.
     """
     profile = GuestFaceProfile(
         guest_id=guest_id,
@@ -777,11 +1091,13 @@ async def enroll(
         .scalars()
         .all()
     )
-    for stale in existing[MAX_PROFILES_PER_GUEST:]:
+    others = [p for p in reversed(existing) if p.id != profile.id]  # eng eskisi birinchi
+    victims = [p for p in others if p.source == "vision"] + [p for p in others if p.source != "vision"]
+    for stale in victims[: max(0, len(existing) - MAX_PROFILES_PER_GUEST)]:
         await session.delete(stale)
     await session.flush()
 
-    invalidate_index()
+    invalidate_index(session)
     return profile
 
 
@@ -805,27 +1121,40 @@ async def learn_from_match(
     asta-sekin mos kelmay qoladi. Har ishonchli tanishda yangi ko'rinishni
     qo'shib borish buni o'z-o'zidan tuzatadi.
 
-    Ikki qat'iy shart bor, chunki noto'g'ri o'rganish xatoni MUSTAHKAMLAYDI:
-    ball oddiy chegaradan ancha yuqori bo'lishi va shablon ishonchli (bir
-    nechta mos kadrdan yig'ilgan) bo'lishi kerak.
+    Shartlar qat'iy, chunki noto'g'ri o'rganish xatoni MUSTAHKAMLAYDI —
+    o'rganilgan begona keyin har safar 0.9+ bilan "taniladi":
+
+    * tayanch — XODIM TASDIQLAGAN shablon: yangi ko'rinish aynan unga
+      ``ADAPTIVE_LEARN_THRESHOLD`` dan yuqori o'xshashi kerak (o'rganilgan
+      ko'rinishga o'xshash yetarli emas — zanjir bo'lmaydi);
+    * statistik ustunlik tanishdagidan ``LEARN_Z_EXTRA`` sigma yuqori;
+    * shablon ishonchli (bir nechta mos kadrdan yig'ilgan) va sifatli.
+
+    Chaqiruvchi yana bir mustaqil shartni tekshiradi: mehmon shu filialda
+    faol bronga ega (tasodifiy o'xshash begona aynan hozir turgan mehmonga
+    to'g'ri kelishi — juda kam ehtimol).
     """
-    if result.score < ADAPTIVE_LEARN_THRESHOLD or not template.is_reliable:
+    if result.anchor_score < ADAPTIVE_LEARN_THRESHOLD or not template.is_reliable:
+        return None
+    if result.outlier_z < result.required_z + LEARN_Z_EXTRA:
         return None
     # Sifatsiz kadrdan o'rganish shablonni "o'rtacha yuz"ga yaqinlashtiradi —
     # keyin u hammaga o'xshab qoladi.
     if quality < MIN_RECOGNITION_QUALITY:
         return None
 
-    count = len(
+    sources = (
         (
             await session.execute(
-                select(GuestFaceProfile.id).where(GuestFaceProfile.guest_id == guest_id)
+                select(GuestFaceProfile.source).where(GuestFaceProfile.guest_id == guest_id)
             )
         )
         .scalars()
         .all()
     )
-    if count >= MAX_PROFILES_PER_GUEST:
+    if len(sources) >= MAX_PROFILES_PER_GUEST:
+        return None
+    if sum(source == "vision" for source in sources) >= MAX_LEARNED_PER_GUEST:
         return None
 
     # Mavjud shablonga juda yaqin bo'lsa yangilik qo'shmaydi, faqat indeksni
@@ -881,7 +1210,7 @@ async def forget_guest(session: AsyncSession, *, guest_id: UUID) -> int:
         .values(embedding=None, thumbnail=None)
     )
     await session.flush()
-    invalidate_index()
+    invalidate_index(session)
     return len(profiles)
 
 

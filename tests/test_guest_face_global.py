@@ -22,21 +22,33 @@ def vec(seed: int) -> np.ndarray:
 
 
 class FakeResult:
-    def __init__(self, rows):
+    def __init__(self, rows, first=None):
         self.rows = rows
+        self._first = first
 
     def all(self):
         return list(self.rows)
 
+    def first(self):
+        return self._first
+
 
 class FakeSession:
-    """`execute` indeks qatorlarini qaytaradi va so'rovni eslab qoladi."""
+    """`execute` indeks qatorlarini qaytaradi va indeks so'rovlarini eslab
+    qoladi (holat belgisi va begonalar namunasi so'rovlari alohida)."""
 
     def __init__(self, rows):
         self.rows = rows
         self.statements = []
+        self.signature_checks = 0
 
     async def execute(self, stmt):
+        head = str(stmt).split("FROM")[0]
+        if "count(" in head:
+            self.signature_checks += 1
+            return FakeResult([], first=(len(self.rows), None))
+        if "face_sightings.embedding" in head:
+            return FakeResult([])
         self.statements.append(stmt)
         return FakeResult(self.rows)
 
@@ -51,9 +63,10 @@ def fresh_index():
 GRAND_GUEST = uuid.uuid4()
 ANNA_GUEST = uuid.uuid4()
 # Ikki mehmonxonada biriktirilgan ikki mehmon — indeks ikkalasini ham oladi
+GRAND, ANNA = uuid.uuid4(), uuid.uuid4()
 ROWS = [
-    (uuid.uuid4(), GRAND_GUEST, gfs.pack_embedding(vec(1))),
-    (uuid.uuid4(), ANNA_GUEST, gfs.pack_embedding(vec(2))),
+    (uuid.uuid4(), GRAND_GUEST, gfs.pack_embedding(vec(1)), GRAND, "manual"),
+    (uuid.uuid4(), ANNA_GUEST, gfs.pack_embedding(vec(2)), ANNA, "manual"),
 ]
 
 
@@ -91,6 +104,55 @@ def test_index_is_cached_until_invalidated():
     assert gfs.index_stats()["stale"] is True
     asyncio.run(gfs.identify(session, vec(1)))
     assert len(session.statements) == 2  # qayta qurildi
+
+
+def test_index_notices_changes_made_by_another_process(monkeypatch):
+    """Bu jarayon bilmagan o'zgarish (boshqa worker, o'tkazib yuborilgan
+    signal): davriy tekshiruv bazadagi holat belgisini solishtiradi."""
+    session = FakeSession(list(ROWS))
+    asyncio.run(gfs.identify(session, vec(1)))
+    assert len(session.statements) == 1
+
+    # Muddat o'tdi, baza o'zgarmagan — bitta arzon so'rov, qayta qurish yo'q
+    monkeypatch.setattr(gfs, "INDEX_RECHECK_SECONDS", 0)
+    checks = session.signature_checks
+    asyncio.run(gfs.identify(session, vec(1)))
+    assert session.signature_checks == checks + 1 and len(session.statements) == 1
+
+    # Boshqa jarayon shablon qo'shdi — indeks o'zi yangilanadi
+    newcomer = uuid.uuid4()
+    session.rows.append((uuid.uuid4(), newcomer, gfs.pack_embedding(vec(3)), GRAND, "manual"))
+    result = asyncio.run(gfs.identify(session, vec(3)))
+    assert len(session.statements) == 2 and result.guest_id == newcomer
+
+
+def test_stranger_sample_is_refreshed_without_rebuilding_the_index(monkeypatch):
+    """Ko'rinishlar bazada muddati bilan o'chadi — xotiradagi namuna ham
+    yangilanib turadi, shablonlar esa qayta o'qilmaydi."""
+    session = FakeSession(list(ROWS))
+    index = asyncio.run(gfs.get_index(session))
+    index.cohort = np.vstack([vec(50)])
+    monkeypatch.setattr(gfs, "INDEX_RECHECK_SECONDS", 0)
+    asyncio.run(gfs.get_index(session))
+    assert index.cohort.shape[0] == 1  # hali erta
+
+    monkeypatch.setattr(gfs, "COHORT_REFRESH_SECONDS", 0)
+    assert asyncio.run(gfs.get_index(session)) is index
+    assert index.cohort.shape[0] == 0 and len(session.statements) == 1
+
+
+def test_corrupt_profile_is_skipped_not_fatal():
+    session = FakeSession([*ROWS, (uuid.uuid4(), uuid.uuid4(), b"broken", GRAND, "manual")])
+    result = asyncio.run(gfs.identify(session, vec(1)))
+    assert result.guest_id == GRAND_GUEST and result.candidates == 2
+
+
+def test_index_remembers_where_and_how_each_template_was_enrolled():
+    learned = 0.9 * vec(1) + 0.1 * vec(4)  # Grand mehmonining yangi ko'rinishi
+    session = FakeSession([*ROWS, (uuid.uuid4(), GRAND_GUEST, gfs.pack_embedding(learned), ANNA, "vision")])
+    index = asyncio.run(gfs.get_index(session))
+    assert list(index.hotel_ids) == [GRAND, ANNA, ANNA]
+    assert list(index.anchors) == [True, True, False]
 
 
 def test_forget_guest_removes_everywhere_without_hotel():

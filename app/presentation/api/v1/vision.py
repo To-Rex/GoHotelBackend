@@ -35,7 +35,7 @@ from fastapi import (
     UploadFile,
 )
 from pydantic import ValidationError
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
@@ -334,20 +334,16 @@ async def _handle_event(
     # -- qaror: butun tizim mehmonlari ichidan (mehmonxona/filialdan qat'i
     #    nazar), lekin "tanilgan" faqat to'rt shart birga bajarilsa: ball,
     #    margin, kadrlar konsensusi, statistik ustunlik — va kadr sifati
-    #    yetarli bo'lsa (gfs.decide)
+    #    yetarli bo'lsa (gfs.decide). Boshqa mehmonxonada biriktirilgan
+    #    mehmon kuchliroq dalil bilan taniladi (camera_hotel_id).
     result = await gfs.identify_episode(
         session,
         template,
         samples,
         quality=quality_score if event.quality else None,
         face_pixels=int(event.quality.face_pixels) if event.quality else None,
+        camera_hotel_id=device.hotel_id,
     )
-    if result.status == "uncertain" and result.reason:
-        logger.info(
-            "Yuz aniq emas (%s): kamera=%s ball=%.3f margin=%.3f z=%.1f nomzodlar=%d",
-            result.reason, event.camera_id, result.score, result.margin,
-            result.outlier_z, result.candidates,
-        )
 
     return await _record_and_reply(
         session, device, camera, event, thumbnail, template, result,
@@ -380,9 +376,37 @@ async def _record_and_reply(
             # Indeks eskirgan bo'lishi mumkin — mehmon o'chirilgan bo'lsa
             # moslikni bekor qilamiz va indeksni yangilashga majburlaymiz.
             # (Mehmonlar global — boshqa mehmonxona ro'yxatga olgani ham moslik.)
-            gfs.invalidate_index()
+            gfs.invalidate_index(session)
             guest = None
             status = "unknown"
+
+    # Sessiya kamera filialiga bog'langan — bu "shu filialda faol broni bor".
+    in_house = guest is not None and await _has_active_reservation(
+        session, guest.id, device.hotel_id
+    )
+
+    # Shu filialda broni yo'q mehmon — kam ehtimolli nomzod: begona odam
+    # tasodifan aynan unga o'xshab qolishi mumkin bo'lgan shablonlarning
+    # deyarli hammasi shunday mehmonlarniki. U faqat ancha kuchli dalil bilan
+    # "tanilgan" bo'ladi, aks holda xodim tasdiqlaydigan nomzod bo'lib qoladi.
+    if (
+        status == "recognized" and guest is not None and not in_house
+        and result.outlier_z < result.required_z + gfs.OUT_OF_HOUSE_Z_EXTRA
+    ):
+        result = result.demoted("context")
+        status = result.status
+
+    if result is not None and guest is not None:
+        # Har qaror raqamlari bilan yoziladi: "boshqa odamni tanidi" degan
+        # shikoyatni keyin shu qatordan tekshirish mumkin.
+        logger.info(
+            "Yuz qarori %s%s: kamera=%s mehmon=%s ball=%.3f margin=%.3f z=%.1f "
+            "(talab %.1f) tayanch=%.3f bron=%s nomzodlar=%d",
+            status, f" ({result.reason})" if result.reason else "",
+            event.camera_id, guest.id, result.score, result.margin, result.outlier_z,
+            result.required_z, result.anchor_score, "bor" if in_house else "yo'q",
+            result.candidates,
+        )
 
     # Mehmon ko'rinishga FAQAT "tanilgan"da yoziladi. "Aniq emas" — nomzod:
     # u `matched_profile_id` orqali panelda "tasdiqlang" sifatida ko'rinadi,
@@ -435,15 +459,20 @@ async def _record_and_reply(
                     match_count=GuestFaceProfile.match_count + 1,
                 )
             )
-        learned_profile = await gfs.learn_from_match(
-            session,
-            hotel_id=device.hotel_id,
-            guest_id=guest.id,
-            result=result,
-            template=template,
-            quality=quality_score,
-            camera_id=event.camera_id,
-        )
+        # Yangi ko'rinish faqat shu filialda hozir broni bor mehmondan
+        # o'rganiladi: tasodifiy o'xshash begona aynan shunday mehmonga
+        # to'g'ri kelishi juda kam ehtimol, noto'g'ri o'rganilgan yuz esa
+        # keyin doim o'sha mehmon bo'lib "taniladi".
+        if in_house:
+            learned_profile = await gfs.learn_from_match(
+                session,
+                hotel_id=device.hotel_id,
+                guest_id=guest.id,
+                result=result,
+                template=template,
+                quality=quality_score,
+                camera_id=event.camera_id,
+            )
         if learned_profile is not None:
             sighting.learned_profile_id = learned_profile.id
 
@@ -456,7 +485,7 @@ async def _record_and_reply(
             guest_id=guest.id,
             name=f"{guest.first_name} {guest.last_name}".strip(),
             phone=guest.phone,
-            has_active_reservation=await _has_active_reservation(session, guest.id),
+            has_active_reservation=in_house,
         )
 
     return FaceEventResponse(
@@ -472,12 +501,20 @@ async def _record_and_reply(
     )
 
 
-async def _has_active_reservation(session: AsyncSession, guest_id: UUID) -> bool:
+async def _has_active_reservation(
+    session: AsyncSession, guest_id: UUID, hotel_id: UUID
+) -> bool:
+    """Mehmon shu mehmonxonada (sessiya filialida) faol bronda — asosiy
+    mehmon yoki hamroh sifatida."""
     row = (
         await session.execute(
             select(Reservation.id)
             .where(
-                Reservation.guest_id == guest_id,
+                Reservation.hotel_id == hotel_id,
+                or_(
+                    Reservation.guest_id == guest_id,
+                    Reservation.companions.contains([{"guest_id": str(guest_id)}]),
+                ),
                 Reservation.status.in_(("CONFIRMED", "CHECKED_IN", "PENDING")),
                 Reservation.is_deleted.is_(False),
             )
@@ -1098,7 +1135,7 @@ async def reject_sighting(
         member.acknowledged_at = None
         member.acknowledged_by = None
     await session.flush()
-    gfs.invalidate_index()
+    gfs.invalidate_index(session)
 
     logger.warning(
         "Yuz mosligi rad etildi: ko'rinish=%s mehmon=%s kamera=%s ball=%.3f; "
@@ -1514,5 +1551,6 @@ async def vision_stats(
         "model": gfs.MODEL_NAME,
         "match_threshold": gfs.MATCH_THRESHOLD,
         "match_margin": gfs.MATCH_MARGIN,
+        "required_z": round(gfs.required_z(int(enrolled_here) or 1), 2),
         "index": gfs.index_stats(),
     }
