@@ -4,7 +4,7 @@ from uuid import UUID
 
 from typing import Sequence
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.infrastructure.database.models.guest import Guest
@@ -50,16 +50,20 @@ class GuestRepository(TenantBaseRepository[Guest]):
             Guest.id_document_number.ilike(f"%{query}%"),
         ]
         digits = re.sub(r"\D", "", query)
-        if len(digits) >= 7:
+        order = [Guest.created_at.desc()]
+        # Telefon oxirgi raqamlari bo'yicha ham topiladi — 4 tadan boshlab
+        # ("4433" → "+998 88 153-44-33"). Bunday mosliklar ro'yxat boshida:
+        # katta bazada ular boshqa tasodifiy mosliklar ortida qolib ketmaydi.
+        if len(digits) >= 7 or (len(digits) >= 4 and re.fullmatch(r"[\d\s+()-]+", query)):
             stored = func.regexp_replace(func.coalesce(Guest.phone, ""), r"\D", "", "g")
-            if len(digits) >= 9:
-                conditions.append(func.right(stored, 9) == digits[-9:])
-            else:
-                conditions.append(stored == digits)
+            tail = digits[-9:]
+            by_tail = func.right(stored, len(tail)) == tail
+            conditions.append(by_tail)
+            order.insert(0, case((by_tail, 0), else_=1))
         stmt = select(Guest).where(Guest.is_deleted.is_(False), or_(*conditions))
         if hotel_id is not None:
             stmt = stmt.where(Guest.hotel_id == hotel_id)
-        stmt = stmt.order_by(Guest.created_at.desc()).offset(skip).limit(limit)
+        stmt = stmt.order_by(*order).offset(skip).limit(limit)
         result = await self.session.execute(stmt)
         return list(result.scalars().all())
 
