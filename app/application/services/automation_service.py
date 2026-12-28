@@ -373,7 +373,7 @@ class AutomationService:
 
                     # Odatiy yakunlash oqimi: xona holati va bron hook'lari ishlaydi
                     completed = await HousekeepingService(self.session).update_task_status(
-                        task.id, task.hotel_id, "COMPLETED", task.created_by
+                        task.id, task.hotel_id, "COMPLETED", task.created_by, automatic=True
                     )
                     completed.auto_completed = True
                     await self.session.flush()

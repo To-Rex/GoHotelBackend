@@ -531,8 +531,11 @@ class HousekeepingService:
         status: str,
         user_id: UUID,
         notes: str | None = None,
+        *,
+        automatic: bool = False,
     ) -> HousekeepingTask:
         task = await self.get_task(task_id, hotel_id)
+        was_completed = task.status == "COMPLETED"
 
         valid_statuses = ["OPEN", "IN_PROGRESS", "COMPLETED", "CANCELLED"]
         if status not in valid_statuses:
@@ -583,6 +586,14 @@ class HousekeepingService:
                         create_cleaning_task=False,
                         allowed_statuses=("CHECKED_IN", "CONFIRMED"),
                     )
+
+            # Xona tozalandi — filial hosteslari bilsin (takroriy "yakunlandi"
+            # so'rovida ikkinchi xabar yo'q). `automatic` — rejalashtiruvchi
+            # yopdi: u holda `user_id` yopgan odam emas.
+            if not was_completed:
+                from app.application.services.hostess_service import notify_room_cleaned
+
+                await notify_room_cleaned(self.session, task, user_id, automatic=automatic)
 
         # Status admin/manager tomonidan o'zgartirilganda (bekor qilish, qayta ochish
         # va h.k.) biriktirilgan farroshga xabar beramiz. Farroshning o'z amali

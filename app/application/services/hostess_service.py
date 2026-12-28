@@ -13,12 +13,16 @@ o'sha servislardan o'tadi —
   boradi, tozalash tasdiqlangach bron yopiladi;
 * xona tozalandi → `HousekeepingService.update_task_status(COMPLETED)`.
 
+Teskari yo'nalish ham bor: tozalashni farrosh (yoki boshqa kimdir) yakunlasa,
+filial hosteslari bildirishnoma va push oladi — `notify_room_cleaned`.
+
 Javoblarda SUMMA YO'Q (narx, to'lov, qarz miqdori). Qarz borligining o'zi
 (ha/yo'q) ko'rsatiladi — hostes mehmonni ketmasidan qabulxonaga yo'naltira
 olishi uchun.
 """
 from __future__ import annotations
 
+import logging
 import re
 from datetime import datetime, time, timedelta, timezone
 from uuid import UUID
@@ -34,10 +38,13 @@ from app.core.config import settings
 from app.core.exceptions import ConflictException, NotFoundException
 from app.infrastructure.database.models.guest import Guest
 from app.infrastructure.database.models.housekeeping import HousekeepingTask
+from app.infrastructure.database.models.permission import Permission, UserPermission
 from app.infrastructure.database.models.reservation import Reservation
 from app.infrastructure.database.models.room import Room
 from app.infrastructure.database.models.user import User
 from app.shared.utils import hotel_today
+
+logger = logging.getLogger(__name__)
 
 CHECK_IN_CODE = "hostess.check_in"
 CHECK_OUT_CODE = "hostess.check_out"
@@ -50,12 +57,105 @@ CLEANING_TASK_TYPES = ("CLEANING", "DEEP_CLEANING")
 ACTIVE_TASK_STATUSES = ("OPEN", "IN_PROGRESS")
 
 
+#: Bildirishnoma turi (`notifications.entity_type`); `entity_id` — xona
+ROOM_CLEANED_TYPE = "room_cleaned"
+
+#: Tozalashdan keyin xona qanday holatda qolgani — hostesga bir og'iz izoh
+_AFTER_CLEANING = {
+    "AVAILABLE": "Xona bo'sh — mehmon qabul qilish mumkin",
+    "RESERVED": "Xona bron qilingan — mehmon kutilmoqda",
+    "OCCUPIED": "Xonada mehmon bor",
+    "MAINTENANCE": "Xonada ta'mir davom etmoqda — hali bo'sh emas",
+    "INSPECTION": "Xona tekshiruvda — hali bo'sh emas",
+}
+
+
 def allowed_codes(current_user: dict) -> set[str]:
     """Foydalanuvchiga ochiq hostes amallari. Administrator — hammasi
     (`require_permission` dagi qoida bilan bir xil)."""
     if current_user.get("user_type") in ("ADMIN", "SUPER_ADMIN"):
         return set(HOSTESS_CODES)
     return set(current_user.get("permissions") or []) & set(HOSTESS_CODES)
+
+
+async def hostess_ids(session: AsyncSession, hotel_id: UUID, branch_id: UUID | None) -> set[UUID]:
+    """Shu filialda hostes ruxsatidan kamida bittasi bor faol xodimlar.
+
+    Administratorlar kirmaydi: ularga hamma amal ochiq, lekin har tozalangan
+    xona haqidagi xabar ular uchun shovqin bo'lardi.
+    """
+    rows = await session.execute(
+        select(User.id)
+        .join(UserPermission, UserPermission.user_id == User.id)
+        .join(Permission, Permission.id == UserPermission.permission_id)
+        .where(
+            User.hotel_id == hotel_id,
+            User.user_type == "EMPLOYEE",
+            User.is_deleted.is_(False),
+            User.status == "ACTIVE",
+            Permission.code.in_(HOSTESS_CODES),
+            *((User.branch_id == branch_id,) if branch_id else ()),
+        )
+    )
+    return {row[0] for row in rows.all()}
+
+
+async def notify_room_cleaned(
+    session: AsyncSession,
+    task: HousekeepingTask,
+    actor_id: UUID | None,
+    *,
+    automatic: bool = False,
+) -> None:
+    """Tozalash yakunlandi — filial hosteslariga bildirishnoma va push.
+
+    Xonada yana faol tozalash qolgan bo'lsa (xona hali "Tozalanmoqda") xabar
+    yo'q — oxirgisi yopilganda boradi. Vazifani o'zi yopgan hostes olmaydi;
+    avtomatik yopilganda esa hamma oladi (`actor_id` u yerda vazifani
+    yaratgan odam, yopgan emas).
+
+    Hech qachon xato tashlamaydi va savepoint ichida ishlaydi: xabar
+    yozilmasa ham vazifani yakunlash saqlanadi.
+    """
+    from app.application.services.notification_service import NotificationService
+
+    try:
+        async with session.begin_nested():
+            room = await session.get(Room, task.room_id)
+            if room is None or room.current_status == "CLEANING":
+                return
+            targets = await hostess_ids(session, task.hotel_id, task.branch_id)
+            if not automatic:
+                targets.discard(actor_id)
+            if not targets:
+                return
+
+            if automatic:
+                who = "Vazifa vaqti tugab, avtomatik yopildi"
+            else:
+                actor = await session.get(User, actor_id) if actor_id else None
+                name = (
+                    f"{actor.first_name or ''} {actor.last_name or ''}".strip() if actor else ""
+                )
+                if actor_id is not None and actor_id == task.assigned_to:
+                    who = " ".join(p for p in ("Farrosh", name, "tozalashni yakunladi") if p)
+                else:
+                    who = f"Yakunladi: {name}" if name else "Tozalash yakunlandi"
+            state = _AFTER_CLEANING.get(room.current_status)
+            body = f"{who}. {state}" if state else who
+
+            notifier = NotificationService(session)
+            for user_id in targets:
+                await notifier.notify(
+                    hotel_id=task.hotel_id,
+                    user_id=user_id,
+                    title=f"{room.room_number}-xona tozalandi",
+                    body=body,
+                    entity_type=ROOM_CLEANED_TYPE,
+                    entity_id=room.id,
+                )
+    except Exception:
+        logger.exception("Hostesga tozalash xabarini yuborib bo'lmadi (task=%s)", task.id)
 
 
 def _room_key(room_number: str) -> tuple:

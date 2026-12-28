@@ -11,6 +11,8 @@ Nozik joylar:
    vazifa), tozalash — vazifani yakunlash (bron shu yerda yopiladi).
 3. Qarz hostesni to'xtatmaydi (u pul olmaydi) — kassirlar darhol xabar oladi.
 4. Hostes farrosh emas: unga tozalash vazifasi biriktirilmaydi.
+5. Tozalashni farrosh yakunlasa, filial hosteslari bildirishnoma oladi —
+   xona haqiqatan tozalashdan chiqqanda, bir marta, o'zi yopganidan tashqari.
 """
 from __future__ import annotations
 
@@ -32,7 +34,10 @@ from sqlalchemy.ext.compiler import compiles
 import app.infrastructure.database.models  # noqa: F401 — barcha jadvallar
 from app.application.services import debt_reminder_service as reminders
 from app.application.services import hostess_service
+from app.application.services import automation_service
 from app.application.services.cleaner_assignment import ROLE_STAFF, classify_role
+from app.application.services.housekeeping_service import HousekeepingService
+from app.application.services.notification_service import NotificationService
 from app.application.services.hostess_service import (
     CHECK_IN_CODE,
     CHECK_OUT_CODE,
@@ -51,6 +56,8 @@ from app.infrastructure.database.models.floor import Floor
 from app.infrastructure.database.models.guest import Guest
 from app.infrastructure.database.models.hotel import Hotel
 from app.infrastructure.database.models.housekeeping import HousekeepingTask
+from app.infrastructure.database.models.notification import Notification
+from app.infrastructure.database.models.permission import Permission, UserPermission
 from app.infrastructure.database.models.reservation import Reservation
 from app.infrastructure.database.models.room import Room
 from app.infrastructure.database.models.room_type import RoomType
@@ -121,6 +128,39 @@ class World:
         self.session.add(task)
         await self.session.flush()
         return task
+
+    async def user(self, name: str, **fields) -> uuid.UUID:
+        user = User(**{
+            "id": uuid.uuid4(), "hotel_id": HOTEL, "branch_id": BRANCH, "user_type": "EMPLOYEE",
+            "username": name.lower(), "first_name": name, "last_name": "A",
+            "password_hash": "x", "status": "ACTIVE", **fields,
+        })
+        self.session.add(user)
+        await self.session.flush()
+        return user.id
+
+    async def grant(self, user_id: uuid.UUID, *codes: str) -> None:
+        for code in codes:
+            permission = (
+                await self.session.execute(select(Permission).where(Permission.code == code))
+            ).scalar_one_or_none()
+            if permission is None:
+                permission = Permission(id=uuid.uuid4(), name=code, code=code, module="hostess")
+                self.session.add(permission)
+            self.session.add(UserPermission(
+                id=uuid.uuid4(), user_id=user_id, permission_id=permission.id,
+                hotel_id=HOTEL, granted_by=HOSTESS,
+            ))
+        await self.session.flush()
+
+    async def cleaned_notes(self) -> list[tuple]:
+        """Hosteslarga ketgan "xona tozalandi" xabarlari: (kimga, sarlavha, matn, xona)."""
+        rows = await self.session.execute(
+            select(Notification)
+            .where(Notification.entity_type == hostess_service.ROOM_CLEANED_TYPE)
+            .order_by(Notification.created_at)
+        )
+        return [(n.user_id, n.title, n.body, n.entity_id) for n in rows.scalars().all()]
 
     async def audits(self) -> list[str]:
         rows = await self.session.execute(select(AuditLog.action).order_by(AuditLog.created_at))
@@ -428,6 +468,129 @@ def test_room_cleaned_without_a_task_and_with_other_work():
         await w.task(broken)
         await w.task(broken, task_type="MAINTENANCE")
         assert (await w.service.cleaned(broken.id, HOTEL, HOSTESS))["room_status"] == "MAINTENANCE"
+
+    run(body)
+
+
+# ------------------------------------------ farrosh tugatdi — hostes biladi --
+
+FREE = "Xona bo'sh — mehmon qabul qilish mumkin"
+
+
+def test_hostess_is_told_when_the_cleaner_finishes():
+    async def body(w: World):
+        await w.grant(HOSTESS, CHECK_IN_CODE)  # hostes ruxsatidan bittasi ham yetadi
+        # Olmaydiganlar: boshqa filial, administrator, ishdan ketgan, o'zi yakunlagan
+        await w.grant(await w.user("Kamola", branch_id=OTHER_BRANCH), *HOSTESS_CODES)
+        await w.grant(await w.user("Sardor", user_type="ADMIN"), *HOSTESS_CODES)
+        await w.grant(await w.user("Dilnoza", status="INACTIVE"), ROOM_CLEAN_CODE)
+        await w.grant(CLEANER, ROOM_CLEAN_CODE)
+
+        room = await w.room("7", "CLEANING")
+        task = await w.task(room, assigned_to=CLEANER)
+        housekeeping = HousekeepingService(w.session)
+        await housekeeping.update_task_status(task.id, HOTEL, "COMPLETED", CLEANER)
+        assert await w.cleaned_notes() == [
+            (HOSTESS, "7-xona tozalandi", f"Farrosh Zarina A tozalashni yakunladi. {FREE}", room.id)
+        ]
+        # Takroriy "yakunlandi" — ikkinchi xabar yo'q
+        await housekeeping.update_task_status(task.id, HOTEL, "COMPLETED", CLEANER)
+        assert len(await w.cleaned_notes()) == 1
+
+    run(body)
+
+
+def test_message_waits_for_the_last_cleaning_and_skips_the_hostess_who_confirmed():
+    async def body(w: World):
+        colleague = await w.user("Kamola")
+        await w.grant(HOSTESS, *HOSTESS_CODES)
+        await w.grant(colleague, ROOM_CLEAN_CODE)
+        room = await w.room("21", "CLEANING")
+        first = await w.task(room, assigned_to=CLEANER)
+        await w.task(room, task_type="DEEP_CLEANING")
+
+        await HousekeepingService(w.session).update_task_status(first.id, HOTEL, "COMPLETED", CLEANER)
+        # Xonada yana tozalash bor — hali "tozalandi" emas
+        assert room.current_status == "CLEANING" and await w.cleaned_notes() == []
+
+        # Oxirgisini hostes o'zi tasdiqladi: unga xabar yo'q, hamkasbiga bor
+        await w.service.cleaned(room.id, HOTEL, HOSTESS)
+        assert await w.cleaned_notes() == [
+            (colleague, "21-xona tozalandi", f"Yakunladi: Nilufar A. {FREE}", room.id)
+        ]
+
+    run(body)
+
+
+def test_automatic_closing_tells_the_hostess_and_says_it_was_automatic():
+    async def body(w: World):
+        await w.grant(HOSTESS, CHECK_OUT_CODE)
+        room = await w.room("9", "CLEANING")
+        task = await w.task(room)  # vazifani hostesning "mijoz chiqdi"si yaratgan
+        # Rejalashtiruvchi yopganda `user_id` — vazifani yaratgan odam: u
+        # yopgan emas, shuning uchun xabardan chetda qolmaydi
+        await HousekeepingService(w.session).update_task_status(
+            task.id, HOTEL, "COMPLETED", task.created_by, automatic=True
+        )
+        assert await w.cleaned_notes() == [
+            (HOSTESS, "9-xona tozalandi", f"Vazifa vaqti tugab, avtomatik yopildi. {FREE}", room.id)
+        ]
+
+    run(body)
+    source = pathlib.Path(automation_service.__file__).read_text(encoding="utf-8")
+    assert '"COMPLETED", task.created_by, automatic=True' in source
+
+
+def test_message_says_what_state_the_room_is_left_in():
+    async def body(w: World):
+        await w.grant(HOSTESS, ROOM_CLEAN_CODE)
+        housekeeping = HousekeepingService(w.session)
+
+        # Mehmon turgan xona (kundalik tozalash) — xona holati o'zgarmaydi
+        stay = await w.room("30", "OCCUPIED")
+        task = await w.task(stay, assigned_to=CLEANER)
+        await housekeeping.update_task_status(task.id, HOTEL, "COMPLETED", CLEANER)
+        # Tozalash tugadi, ta'mir hali ochiq
+        broken = await w.room("31", "CLEANING")
+        cleaning = await w.task(broken, assigned_to=CLEANER)
+        repair = await w.task(broken, task_type="MAINTENANCE")
+        await housekeeping.update_task_status(cleaning.id, HOTEL, "COMPLETED", CLEANER)
+        assert [(title, text.split(". ", 1)[1]) for _, title, text, _ in await w.cleaned_notes()] == [
+            ("30-xona tozalandi", "Xonada mehmon bor"),
+            ("31-xona tozalandi", "Xonada ta'mir davom etmoqda — hali bo'sh emas"),
+        ]
+
+        # Tozalash emas (ta'mir) va bekor qilingan tozalash — xabar yo'q
+        await housekeeping.update_task_status(repair.id, HOTEL, "COMPLETED", CLEANER)
+        cancelled = await w.task(await w.room("32", "CLEANING"), assigned_to=CLEANER)
+        await housekeeping.update_task_status(cancelled.id, HOTEL, "CANCELLED", CLEANER)
+        assert len(await w.cleaned_notes()) == 2
+
+    run(body)
+
+
+def test_failed_message_never_breaks_the_cleaning(monkeypatch):
+    real, calls = NotificationService.notify, []
+
+    async def second_one_fails(self, **fields):
+        calls.append(fields["user_id"])
+        if len(calls) > 1:
+            raise RuntimeError("bildirishnoma yozilmadi")
+        return await real(self, **fields)
+
+    monkeypatch.setattr(NotificationService, "notify", second_one_fails)
+
+    async def body(w: World):
+        await w.grant(HOSTESS, ROOM_CLEAN_CODE)
+        await w.grant(await w.user("Kamola"), ROOM_CLEAN_CODE)
+        room = await w.room("40", "CLEANING")
+        task = await w.task(room, assigned_to=CLEANER)
+        await HousekeepingService(w.session).update_task_status(task.id, HOTEL, "COMPLETED", CLEANER)
+        assert len(calls) == 2
+        # Vazifa yakunlandi va saqlanadi; yarim yozilgan xabar qolmaydi
+        await w.session.commit()
+        assert (task.status, room.current_status) == ("COMPLETED", "AVAILABLE")
+        assert await w.cleaned_notes() == []
 
     run(body)
 
