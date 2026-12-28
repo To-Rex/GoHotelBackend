@@ -49,6 +49,28 @@ def _map_notification_type(n: Notification) -> str:
     return "system"
 
 
+def _item(n: Notification) -> dict:
+    """Ro'yxat satri (mobil format). `entity_type`/`entity_id` — sayt xabar
+    nima haqidaligini bilib, tegishli sahifani ochishi uchun."""
+    return {
+        "id": str(n.id),
+        "type": _map_notification_type(n),
+        "title": n.title,
+        "message": n.body or "",
+        "room_number": None,
+        "timestamp": n.created_at.isoformat() if n.created_at else None,
+        "is_read": n.is_read,
+        "has_actions": n.entity_type in ("task", "problem"),
+        "task_id": (
+            str(n.entity_id)
+            if n.entity_type == "task" and n.entity_id
+            else None
+        ),
+        "entity_type": n.entity_type,
+        "entity_id": str(n.entity_id) if n.entity_id else None,
+    }
+
+
 @router.post("/test-push", response_model=TestPushResponse)
 async def test_push(data: TestPushRequest):
     """SINOV endpointi — FCM tokenga to'g'ridan-to'g'ri push yuboradi.
@@ -180,24 +202,7 @@ async def get_notifications(
     notifications = await service.get_my_notifications(
         current_user["id"], skip=skip, limit=limit, unread_only=unread_only
     )
-    return [
-        {
-            "id": str(n.id),
-            "type": _map_notification_type(n),
-            "title": n.title,
-            "message": n.body or "",
-            "room_number": None,
-            "timestamp": n.created_at.isoformat() if n.created_at else None,
-            "is_read": n.is_read,
-            "has_actions": n.entity_type in ("task", "problem"),
-            "task_id": (
-                str(n.entity_id)
-                if n.entity_type == "task" and n.entity_id
-                else None
-            ),
-        }
-        for n in notifications
-    ]
+    return [_item(n) for n in notifications]
 
 
 @router.get("/broadcasts")
@@ -214,24 +219,7 @@ async def get_broadcasts(
         h_id = _get_hotel_id(current_user)
     service = NotificationService(session)
     notifications = await service.get_hotel_notifications(h_id, skip=skip, limit=limit)
-    return [
-        {
-            "id": str(n.id),
-            "type": _map_notification_type(n),
-            "title": n.title,
-            "message": n.body or "",
-            "room_number": None,
-            "timestamp": n.created_at.isoformat() if n.created_at else None,
-            "is_read": n.is_read,
-            "has_actions": n.entity_type in ("task", "problem"),
-            "task_id": (
-                str(n.entity_id)
-                if n.entity_type == "task" and n.entity_id
-                else None
-            ),
-        }
-        for n in notifications
-    ]
+    return [_item(n) for n in notifications]
 
 
 @router.put("/{notification_id}/read", response_model=MessageResponse)
@@ -241,7 +229,7 @@ async def mark_read(
     current_user: dict = Depends(get_current_user),
 ):
     service = NotificationService(session)
-    await service.mark_read(notification_id)
+    await service.mark_read(notification_id, current_user["id"])
     return {"message": "Notification marked as read"}
 
 

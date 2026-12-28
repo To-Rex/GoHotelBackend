@@ -200,8 +200,8 @@ class NotificationService:
             user_id, skip, limit, unread_only
         )
 
-    async def mark_read(self, notification_id: UUID):
-        await self.repo.mark_as_read(notification_id)
+    async def mark_read(self, notification_id: UUID, user_id: UUID):
+        await self.repo.mark_as_read(notification_id, user_id)
 
     async def get_hotel_notifications(
         self, hotel_id: UUID | None, skip: int = 0, limit: int = 50

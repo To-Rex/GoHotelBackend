@@ -106,10 +106,11 @@ class NotificationRepository:
         result = await self.session.execute(stmt)
         return list(result.scalars().all())
 
-    async def mark_as_read(self, notification_id: UUID) -> None:
+    async def mark_as_read(self, notification_id: UUID, user_id: UUID) -> None:
+        # Faqat o'z xabari: birovning xabarini id bo'yicha o'qilgan qilib bo'lmaydi
         stmt = (
             update(Notification)
-            .where(Notification.id == notification_id)
+            .where(Notification.id == notification_id, Notification.user_id == user_id)
             .values(is_read=True)
         )
         await self.session.execute(stmt)
