@@ -16,11 +16,14 @@ from app.shared.mixins import UUIDPrimaryKeyMixin
 #: id'si yoziladi (yopilgan sessiyaning refresh tokeni endi kerak emas).
 # shortcut: belgi alohida ustun o'rniga refresh_token_hash da turadi, sessiyalar bo'yicha hisobot kerak bo'lganda `revoked_by` ustuniga ko'chirish
 FORCED_MARK = "forced:"
+#: Xodim parolini almashtirganda boshqa qurilmalaridagi sessiyalari shu belgi
+#: bilan yopiladi — u yerda "administrator chiqardi" emas, to'g'ri sabab chiqadi.
+PASSWORD_CHANGED_MARK = FORCED_MARK + "password"
 
 
-def closed_by_admin(row: "UserSession | None") -> bool:
-    """Sessiyani administrator majburan yopganmi — xodim o'zi chiqqani yoki
-    token yangilangani emas."""
+def force_closed(row: "UserSession | None") -> bool:
+    """Sessiya majburan yopilganmi (administrator chiqargan yoki parol
+    almashtirilgan) — xodim o'zi chiqqani yoki token yangilangani emas."""
     return (
         row is not None
         and row.revoked_at is not None

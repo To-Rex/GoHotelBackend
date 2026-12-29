@@ -35,8 +35,12 @@ from app.infrastructure.auth.jwt import (
     decode_face_challenge_token,
     decode_token,
 )
-from app.infrastructure.auth.password import verify_password
-from app.infrastructure.database.models.user_session import closed_by_admin
+from app.infrastructure.auth.password import hash_password, verify_password
+from app.infrastructure.database.models.user_session import (
+    FORCED_MARK,
+    PASSWORD_CHANGED_MARK,
+    force_closed,
+)
 from app.infrastructure.database.repositories.user_repo import UserRepository, SessionRepository
 from app.shared.utils import generate_jti
 
@@ -46,9 +50,18 @@ logger = logging.getLogger(__name__)
 #: Administrator xodimni hisobdan chiqargan. Sayt shu kod bo'yicha xodimni
 #: kirish sahifasiga o'tkazib, sababini ko'rsatadi.
 FORCED_LOGOUT_CODE = "FORCED_LOGOUT"
+#: Parol almashtirilgan: boshqa qurilmalardagi sessiyalar yopilgan.
+PASSWORD_CHANGED_CODE = "PASSWORD_CHANGED"
+#: bcrypt 72 baytdan uzun parolni qabul qilmaydi (xato beradi)
+PASSWORD_MAX_BYTES = 72
 
 
-def forced_logout_error() -> UnauthorizedException:
+def forced_logout_error(row) -> UnauthorizedException:
+    """Majburan yopilgan sessiya (`force_closed`) uchun 401 — sababi bilan."""
+    if row.refresh_token_hash == PASSWORD_CHANGED_MARK:
+        return UnauthorizedException(
+            "Parol o'zgartirildi. Yangi parol bilan qayta kiring.", PASSWORD_CHANGED_CODE
+        )
     return UnauthorizedException(
         "Administrator sizni hisobdan chiqardi. Qayta kiring.", FORCED_LOGOUT_CODE
     )
@@ -268,8 +281,8 @@ class AuthService:
 
         jti = payload.get("jti")
         session = await self.session_repo.get_by_jti(jti)
-        if closed_by_admin(session):
-            raise forced_logout_error()
+        if force_closed(session):
+            raise forced_logout_error(session)
         if not session or session.revoked_at:
             raise UnauthorizedException("Session revoked", "SESSION_REVOKED")
 
@@ -358,11 +371,48 @@ class AuthService:
         menejer). Nechta ochiq sessiya yopilganini qaytaradi. Xodim paroli
         bilan qayta kira oladi — butunlay to'xtatish uchun hisob nofaol
         qilinadi."""
-        closed = await self.session_repo.force_close_all(user.id, by)
+        closed = await self.session_repo.force_close_all(user.id, f"{FORCED_MARK}{by}")
         # Chiqarilgan xodimga push bormasin — o'zi chiqqandagidek (/auth/logout)
         user.fcm_token = None
         await self.session.flush()
         logger.info("Xodim hisobdan chiqarildi: user=%s by=%s sessions=%s", user.id, by, closed)
+        return closed
+
+    async def change_password(
+        self, user_id: UUID, current: str, new: str, keep_jti: str, keep_push: bool = False
+    ) -> int:
+        """O'z parolini almashtirish — joriy parolni bilish shart.
+
+        Boshqa qurilmalardagi sessiyalar darhol yopiladi (parol begona qo'lga
+        tushgan bo'lishi mumkin); shu qurilma (`keep_jti`) ishlashda davom
+        etadi. Nechta ochiq sessiya yopilganini qaytaradi.
+
+        Xato 401 EMAS: 401 ni sayt va mobil ilova "sessiya tugadi" deb
+        tushunib, xodimni tizimdan chiqarib yuborardi.
+        """
+        user = await self.user_repo.get_by_id(user_id)
+        if (
+            not user
+            or len(current.encode("utf-8")) > PASSWORD_MAX_BYTES
+            or not verify_password(current, user.password_hash)
+        ):
+            raise ValidationException("Joriy parol noto'g'ri", "WRONG_PASSWORD")
+        if new == current:
+            raise ValidationException(
+                "Yangi parol joriy paroldan farq qilishi kerak", "SAME_PASSWORD"
+            )
+        if len(new.encode("utf-8")) > PASSWORD_MAX_BYTES:
+            raise ValidationException("Parol juda uzun", "PASSWORD_TOO_LONG")
+        user.password_hash = hash_password(new)
+        closed = await self.session_repo.force_close_all(
+            user.id, PASSWORD_CHANGED_MARK, keep_jti=keep_jti
+        )
+        # Yopilgan telefonga push bormasin. Parol mobil ilovaning o'zidan
+        # almashtirilsa (`keep_push`) — o'sha telefon tokeni qoladi.
+        if not keep_push:
+            user.fcm_token = None
+        await self.session.flush()
+        logger.info("Parol almashtirildi: user=%s other_sessions=%s", user.id, closed)
         return closed
 
     # ------------------------------------------- mehmonxona/filial tanlash --

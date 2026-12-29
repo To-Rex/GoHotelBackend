@@ -11,6 +11,12 @@ class LoginRequest(BaseModel):
     fcm_token: str | None = Field(default=None, max_length=4096)
 
 
+class ChangePasswordRequest(BaseModel):
+    current_password: str = Field(..., min_length=1, max_length=200)
+    # Kirishdagi bilan bir xil chegara: qisqarog'i bilan kirib bo'lmaydi
+    new_password: str = Field(..., min_length=6, max_length=200)
+
+
 class TokenResponse(BaseModel):
     access_token: str
     refresh_token: str

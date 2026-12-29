@@ -8,6 +8,7 @@ from app.core.database import get_db
 from app.application.services.auth_service import AuthService
 from app.application.services.webauthn_service import WebAuthnService
 from app.application.dto.auth import (
+    ChangePasswordRequest,
     FaceSkipRequest,
     ContextSwitchRequest,
     LoginRequest,
@@ -107,6 +108,25 @@ async def logout(
         user.fcm_token = None
         await session.flush()
     return {"message": "Logged out successfully"}
+
+
+@router.post("/change-password")
+async def change_password(
+    data: ChangePasswordRequest,
+    request: Request,
+    session: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    """O'z parolini almashtirish (har qanday xodim, profil sahifasidan).
+    Boshqa qurilmalardagi kirishlar yopiladi; javobda — nechtasi."""
+    closed = await AuthService(session).change_password(
+        current_user["id"],
+        data.current_password,
+        data.new_password,
+        keep_jti=current_user["jti"],
+        keep_push=(request.headers.get("user-agent") or "").startswith("Dart/"),
+    )
+    return {"changed": True, "other_sessions": closed}
 
 
 @router.get("/session", status_code=204)

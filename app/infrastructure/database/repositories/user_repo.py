@@ -6,7 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.infrastructure.database.models.permission import Permission, UserPermission
 from app.infrastructure.database.models.user import User
-from app.infrastructure.database.models.user_session import FORCED_MARK, UserSession
+from app.infrastructure.database.models.user_session import UserSession
 from app.infrastructure.database.repositories.base import BaseRepository
 from app.infrastructure.tenant.branch_scope import scoped_branch_id
 
@@ -179,14 +179,17 @@ class SessionRepository:
             session.revoked_at = datetime.now(timezone.utc)
             await self.session.flush()
 
-    async def force_close_all(self, user_id: UUID, by: UUID) -> int:
-        """Xodimni hisobdan chiqarish: muddati tugamagan BARCHA sessiyalari
-        majburan yopilgan deb belgilanadi. Token yangilanganda yopilgan
-        eskilari ham — ularning access tokeni hali amal qilishi mumkin.
+    async def force_close_all(self, user_id: UUID, mark: str, keep_jti: str | None = None) -> int:
+        """Hisobning muddati tugamagan BARCHA sessiyalarini majburan yopilgan
+        deb belgilaydi (`mark` — sababi: FORCED_MARK… yoki PASSWORD_CHANGED_MARK).
+        Token yangilanganda yopilgan eskilari ham — ularning access tokeni hali
+        amal qilishi mumkin. `keep_jti` — tegilmaydigan (joriy) sessiya.
 
         Nechta OCHIQ sessiya yopilganini qaytaradi."""
         now = datetime.now(timezone.utc)
-        alive = (UserSession.user_id == user_id, UserSession.expires_at > now)
+        alive = [UserSession.user_id == user_id, UserSession.expires_at > now]
+        if keep_jti:
+            alive.append(UserSession.token_jti != keep_jti)
         closed = (
             await self.session.execute(
                 select(func.count())
@@ -199,7 +202,7 @@ class SessionRepository:
             .where(*alive)
             .values(
                 revoked_at=func.coalesce(UserSession.revoked_at, now),
-                refresh_token_hash=f"{FORCED_MARK}{by}",
+                refresh_token_hash=mark,
             )
         )
         return closed

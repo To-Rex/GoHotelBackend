@@ -13,7 +13,7 @@ from app.application.services.auth_service import forced_logout_error
 from app.application.services.work_hours_access import assert_within_work_hours
 from app.core.database import get_db
 from app.infrastructure.auth.jwt import decode_token
-from app.infrastructure.database.models.user_session import closed_by_admin
+from app.infrastructure.database.models.user_session import force_closed
 from app.infrastructure.database.repositories.user_repo import UserRepository, SessionRepository
 from app.infrastructure.tenant.branch_scope import (
     MUTATING_METHODS,
@@ -41,8 +41,9 @@ LOCK_EXEMPT_PREFIXES = (
 async def assert_session_open(session: AsyncSession, payload: dict) -> None:
     """Token sessiyasi hamon ochiqmi — har so'rovda, bitta indeksli so'rov.
 
-    Administrator xodimni hisobdan chiqargan bo'lsa (sessiya majburan
-    yopilgan), token muddati tugashini kutmay DARHOL 401 `FORCED_LOGOUT`.
+    Administrator xodimni hisobdan chiqargan yoki xodim parolini almashtirgan
+    bo'lsa (sessiya majburan yopilgan), token muddati tugashini kutmay DARHOL
+    401 `FORCED_LOGOUT` / `PASSWORD_CHANGED`.
     Xodim o'zi chiqqan yoki token yangilangan sessiyaning access tokeni
     avvalgidek muddatigacha ishlaydi; sessiya yozuvi bo'lmagan tokenlar
     (MCP ulanishi) ham.
@@ -53,8 +54,8 @@ async def assert_session_open(session: AsyncSession, payload: dict) -> None:
     darhol ishlamay qoladi.
     """
     live = await SessionRepository(session).get_by_jti(payload.get("jti") or "")
-    if closed_by_admin(live):
-        raise forced_logout_error()
+    if force_closed(live):
+        raise forced_logout_error(live)
     if payload.get("user_type") == CONFIGURATOR_TYPE and (
         live is None
         or live.revoked_at is not None
