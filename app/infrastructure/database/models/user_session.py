@@ -11,6 +11,23 @@ from app.infrastructure.database.models.base import Base
 from app.shared.mixins import UUIDPrimaryKeyMixin
 
 
+#: Majburan yopilgan sessiya belgisi: administrator xodimni hisobdan
+#: chiqarganda saqlangan refresh token o'rniga shu belgi va chiqargan odamning
+#: id'si yoziladi (yopilgan sessiyaning refresh tokeni endi kerak emas).
+# shortcut: belgi alohida ustun o'rniga refresh_token_hash da turadi, sessiyalar bo'yicha hisobot kerak bo'lganda `revoked_by` ustuniga ko'chirish
+FORCED_MARK = "forced:"
+
+
+def closed_by_admin(row: "UserSession | None") -> bool:
+    """Sessiyani administrator majburan yopganmi — xodim o'zi chiqqani yoki
+    token yangilangani emas."""
+    return (
+        row is not None
+        and row.revoked_at is not None
+        and (row.refresh_token_hash or "").startswith(FORCED_MARK)
+    )
+
+
 class UserSession(UUIDPrimaryKeyMixin, Base):
     __tablename__ = "user_sessions"
 

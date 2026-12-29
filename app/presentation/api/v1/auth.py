@@ -1,6 +1,7 @@
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
@@ -23,7 +24,8 @@ from app.application.dto.webauthn import (
     WebAuthnOptionsResponse,
     WebAuthnRegisterVerifyRequest,
 )
-from app.presentation.middleware.auth import get_current_user
+from app.infrastructure.auth.jwt import decode_token
+from app.presentation.middleware.auth import assert_session_open, get_current_user, security
 
 router = APIRouter()
 
@@ -105,6 +107,22 @@ async def logout(
         user.fcm_token = None
         await session.flush()
     return {"message": "Logged out successfully"}
+
+
+@router.get("/session", status_code=204)
+async def session_alive(
+    credentials: HTTPAuthorizationCredentials | None = Depends(security),
+    session: AsyncSession = Depends(get_db),
+) -> Response:
+    """Sessiya hamon ochiqmi. Sayt ochiq turganda har 10 soniyada so'raydi:
+    administrator xodimni hisobdan chiqarsa, xodim hech narsa bosmasa ham
+    tezda kirish sahifasiga chiqadi. Ataylab yengil — bitta indeksli so'rov,
+    `get_current_user` ning qolgan tekshiruvlarisiz."""
+    payload = decode_token(credentials.credentials) if credentials else None
+    if not payload or payload.get("type") != "access":
+        raise HTTPException(status_code=401, detail="Invalid or expired token")
+    await assert_session_open(session, payload)
+    return Response(status_code=204)
 
 
 @router.get("/me", response_model=UserProfileResponse)

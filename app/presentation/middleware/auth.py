@@ -9,9 +9,11 @@ from app.application.services.configurator_access import (
     effective_user_type,
 )
 from app.application.services import presence_service
+from app.application.services.auth_service import forced_logout_error
 from app.application.services.work_hours_access import assert_within_work_hours
 from app.core.database import get_db
 from app.infrastructure.auth.jwt import decode_token
+from app.infrastructure.database.models.user_session import closed_by_admin
 from app.infrastructure.database.repositories.user_repo import UserRepository, SessionRepository
 from app.infrastructure.tenant.branch_scope import (
     MUTATING_METHODS,
@@ -34,6 +36,31 @@ LOCK_EXEMPT_PREFIXES = (
     # Faollik signali faqat o'z jadvaliga yozadi — filial navbatini band qilmasin
     "/api/v1/presence/",
 )
+
+
+async def assert_session_open(session: AsyncSession, payload: dict) -> None:
+    """Token sessiyasi hamon ochiqmi — har so'rovda, bitta indeksli so'rov.
+
+    Administrator xodimni hisobdan chiqargan bo'lsa (sessiya majburan
+    yopilgan), token muddati tugashini kutmay DARHOL 401 `FORCED_LOGOUT`.
+    Xodim o'zi chiqqan yoki token yangilangan sessiyaning access tokeni
+    avvalgidek muddatigacha ishlaydi; sessiya yozuvi bo'lmagan tokenlar
+    (MCP ulanishi) ham.
+
+    Sozlovchi istalgan mehmonxonaga kira oladi, shuning uchun uning tokeni
+    boshqalarnikidan qat'iyroq tekshiriladi: panelda to'xtatilsa/o'chirilsa
+    yoki boshqa mehmonxonaga o'tsa (eski sessiya yopiladi), eski token ham
+    darhol ishlamay qoladi.
+    """
+    live = await SessionRepository(session).get_by_jti(payload.get("jti") or "")
+    if closed_by_admin(live):
+        raise forced_logout_error()
+    if payload.get("user_type") == CONFIGURATOR_TYPE and (
+        live is None
+        or live.revoked_at is not None
+        or str(live.user_id) != str(payload.get("sub"))
+    ):
+        raise HTTPException(status_code=401, detail="Session revoked")
 
 
 async def get_current_user(
@@ -65,21 +92,7 @@ async def get_current_user(
     user_type = payload.get("user_type", "")
     hotel_id = _safe_uuid(payload.get("hotel_id"))
 
-    # --- Sozlovchi: sessiya hamon ochiqmi ---
-    #
-    # Sozlovchi istalgan mehmonxonaga kira oladi, shuning uchun uning tokeni
-    # boshqalarnikidan qat'iyroq tekshiriladi: panelda to'xtatilsa/o'chirilsa
-    # yoki boshqa mehmonxonaga o'tsa (eski sessiya yopiladi), eski token
-    # muddati tugashini kutmay DARHOL ishlamay qoladi. Bitta indeksli so'rov,
-    # faqat sozlovchi uchun.
-    if user_type == CONFIGURATOR_TYPE:
-        live = await SessionRepository(session).get_by_jti(payload.get("jti") or "")
-        if (
-            live is None
-            or live.revoked_at is not None
-            or str(live.user_id) != str(user_id)
-        ):
-            raise HTTPException(status_code=401, detail="Session revoked")
+    await assert_session_open(session, payload)
 
     # --- Qurilma hamon ruxsat etilganmi ---
     #

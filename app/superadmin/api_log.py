@@ -97,6 +97,8 @@ CLIENT_FAILURES_MAX = 50
 _SKIP_PREFIXES = (
     "/api/v1/superadmin/api-logs",
     "/api/v1/client-errors",
+    # Sayt har 10 soniyada so'raydi — jurnalni to'ldirib yubormasin
+    "/api/v1/auth/session",
     "/docs",
     "/redoc",
     "/openapi.json",

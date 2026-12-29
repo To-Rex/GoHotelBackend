@@ -181,7 +181,7 @@ def test_configurator_token_dies_with_its_session():
     tok = token("CONFIGURATOR", HOTEL_A, user_id=USER_ID)
     for live in (
         None,
-        SimpleNamespace(user_id=USER_ID, revoked_at="2026-10-02"),
+        SimpleNamespace(user_id=USER_ID, revoked_at="2026-10-02", refresh_token_hash="refresh"),
         SimpleNamespace(user_id=uuid.uuid4(), revoked_at=None),
     ):
         with pytest.raises(HTTPException) as err:
@@ -201,8 +201,9 @@ def test_existing_roles_unchanged():
         user = current(token(user_type, HOTEL_A, device_id="d"), device="d", live=None)
         assert user["user_type"] == user_type
         assert user["actual_user_type"] == user_type
-        # Boshqa rollarda sessiya so'rovi yo'q — avvalgidek
-        assert user["_session_queries"] == 0
+        # Boshqa rollarda bitta sessiya so'rovi: administrator hisobdan
+        # chiqarganmi (test_force_logout). Yozuv topilmasa ham o'tadi.
+        assert user["_session_queries"] == 1
 
 
 # ------------------------------------------------ mehmonxona tanlash --

@@ -1,12 +1,12 @@
 from datetime import datetime, timezone
 from uuid import UUID
 
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.infrastructure.database.models.permission import Permission, UserPermission
 from app.infrastructure.database.models.user import User
-from app.infrastructure.database.models.user_session import UserSession
+from app.infrastructure.database.models.user_session import FORCED_MARK, UserSession
 from app.infrastructure.database.repositories.base import BaseRepository
 from app.infrastructure.tenant.branch_scope import scoped_branch_id
 
@@ -178,3 +178,28 @@ class SessionRepository:
         if session:
             session.revoked_at = datetime.now(timezone.utc)
             await self.session.flush()
+
+    async def force_close_all(self, user_id: UUID, by: UUID) -> int:
+        """Xodimni hisobdan chiqarish: muddati tugamagan BARCHA sessiyalari
+        majburan yopilgan deb belgilanadi. Token yangilanganda yopilgan
+        eskilari ham — ularning access tokeni hali amal qilishi mumkin.
+
+        Nechta OCHIQ sessiya yopilganini qaytaradi."""
+        now = datetime.now(timezone.utc)
+        alive = (UserSession.user_id == user_id, UserSession.expires_at > now)
+        closed = (
+            await self.session.execute(
+                select(func.count())
+                .select_from(UserSession)
+                .where(*alive, UserSession.revoked_at.is_(None))
+            )
+        ).scalar_one()
+        await self.session.execute(
+            update(UserSession)
+            .where(*alive)
+            .values(
+                revoked_at=func.coalesce(UserSession.revoked_at, now),
+                refresh_token_hash=f"{FORCED_MARK}{by}",
+            )
+        )
+        return closed

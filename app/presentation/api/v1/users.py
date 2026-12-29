@@ -5,8 +5,9 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
-from app.core.exceptions import ForbiddenException, NotFoundException
+from app.core.exceptions import ForbiddenException, NotFoundException, ValidationException
 from app.infrastructure.database.models.user import User
+from app.application.services.auth_service import AuthService
 from app.application.services.user_service import UserService
 from app.application.services.work_hours_access import (
     ADMIN_TYPES,
@@ -174,3 +175,30 @@ async def delete_employee(
     service = UserService(session)
     await service.delete_employee(employee_id, h_id)
     return {"message": "Employee deleted"}
+
+
+@router.post("/{employee_id}/logout")
+async def logout_employee(
+    employee_id: UUID = Path(),
+    session: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(require_permission("employee.update")),
+):
+    """Xodimni hisobdan chiqarish: barcha qurilmalaridagi (sayt, mobil ilova)
+    sessiyalari yopiladi va keyingi so'rovidayoq kirish sahifasiga chiqadi.
+
+    Xodimni tahrirlay oladigan har kim (administrator, menejer) — o'z
+    mehmonxonasi va filiali ichida. Xodim paroli bilan qayta kira oladi.
+    """
+    if employee_id == current_user["id"]:
+        raise ValidationException(
+            "O'zingizni chiqarish uchun «Chiqish» tugmasidan foydalaning", "SELF_LOGOUT"
+        )
+    h_id = current_user.get("hotel_id")
+    if not h_id and current_user["user_type"] == "SUPER_ADMIN":
+        target = await session.get(User, employee_id)
+        h_id = target.hotel_id if target else None
+    if not h_id:
+        raise ForbiddenException("Hotel context required")
+    employee = await UserService(session).get_employee(employee_id, h_id)
+    closed = await AuthService(session).force_logout(employee, current_user["id"])
+    return {"sessions": closed}

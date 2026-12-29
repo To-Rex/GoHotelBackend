@@ -36,11 +36,22 @@ from app.infrastructure.auth.jwt import (
     decode_token,
 )
 from app.infrastructure.auth.password import verify_password
+from app.infrastructure.database.models.user_session import closed_by_admin
 from app.infrastructure.database.repositories.user_repo import UserRepository, SessionRepository
 from app.shared.utils import generate_jti
 
 
 logger = logging.getLogger(__name__)
+
+#: Administrator xodimni hisobdan chiqargan. Sayt shu kod bo'yicha xodimni
+#: kirish sahifasiga o'tkazib, sababini ko'rsatadi.
+FORCED_LOGOUT_CODE = "FORCED_LOGOUT"
+
+
+def forced_logout_error() -> UnauthorizedException:
+    return UnauthorizedException(
+        "Administrator sizni hisobdan chiqardi. Qayta kiring.", FORCED_LOGOUT_CODE
+    )
 
 
 class AuthService:
@@ -257,6 +268,8 @@ class AuthService:
 
         jti = payload.get("jti")
         session = await self.session_repo.get_by_jti(jti)
+        if closed_by_admin(session):
+            raise forced_logout_error()
         if not session or session.revoked_at:
             raise UnauthorizedException("Session revoked", "SESSION_REVOKED")
 
@@ -339,6 +352,18 @@ class AuthService:
 
     async def logout(self, jti: str) -> None:
         await self.session_repo.revoke_session(jti)
+
+    async def force_logout(self, user, by: UUID) -> int:
+        """Xodimni barcha qurilmalarida hisobdan chiqaradi (administrator yoki
+        menejer). Nechta ochiq sessiya yopilganini qaytaradi. Xodim paroli
+        bilan qayta kira oladi — butunlay to'xtatish uchun hisob nofaol
+        qilinadi."""
+        closed = await self.session_repo.force_close_all(user.id, by)
+        # Chiqarilgan xodimga push bormasin — o'zi chiqqandagidek (/auth/logout)
+        user.fcm_token = None
+        await self.session.flush()
+        logger.info("Xodim hisobdan chiqarildi: user=%s by=%s sessions=%s", user.id, by, closed)
+        return closed
 
     # ------------------------------------------- mehmonxona/filial tanlash --
 
