@@ -13,7 +13,13 @@ from app.application.services.work_hours_access import (
     ADMIN_TYPES,
     outside_flag_change_error,
 )
-from app.application.dto.user import EmployeeCreateRequest, EmployeeUpdateRequest, UserResponse
+from app.application.dto.user import (
+    EmployeeCreateRequest,
+    EmployeeListItem,
+    EmployeeUpdateRequest,
+    UserResponse,
+)
+from app.infrastructure.database.repositories.user_repo import SessionRepository
 from app.application.dto.common import MessageResponse
 from app.presentation.middleware.auth import get_current_user, require_permission
 from app.presentation.api.v1._deps import require_active_hotel
@@ -50,7 +56,7 @@ def _assert_own_branch(current_user: dict, branch_id) -> None:
         )
 
 
-@router.get("/", response_model=list[UserResponse])
+@router.get("/", response_model=list[EmployeeListItem])
 async def list_employees(
     status: str | None = Query(default=None),
     skip: int = Query(default=0, ge=0),
@@ -64,7 +70,20 @@ async def list_employees(
     else:
         h_id = _get_hotel_id(current_user)
     service = UserService(session)
-    return await service.get_employees(h_id, skip=skip, limit=limit, status=status)
+    employees = await service.get_employees(h_id, skip=skip, limit=limit, status=status)
+    # Kim tizimga kirgani faqat xodimni hisobdan chiqara oladiganlarga
+    # (`logout_employee` dagi ruxsat) ko'rinadi — tugma shunga qarab yonadi
+    counts = None
+    if current_user["user_type"] in ADMIN_TYPES or "employee.update" in current_user.get(
+        "permissions", []
+    ):
+        counts = await SessionRepository(session).open_counts([e.id for e in employees])
+    return [
+        EmployeeListItem.model_validate(e).model_copy(
+            update={"active_sessions": None if counts is None else counts.get(e.id, 0)}
+        )
+        for e in employees
+    ]
 
 
 @router.post("/", response_model=UserResponse)

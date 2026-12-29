@@ -179,6 +179,22 @@ class SessionRepository:
             session.revoked_at = datetime.now(timezone.utc)
             await self.session.flush()
 
+    async def open_counts(self, user_ids: list[UUID]) -> dict[UUID, int]:
+        """Har bir hisobning ochiq (yopilmagan, muddati tugamagan) sessiyalari
+        soni — bitta so'rov. Ro'yxatda yo'q hisob — ochiq sessiyasi yo'q."""
+        if not user_ids:
+            return {}
+        rows = await self.session.execute(
+            select(UserSession.user_id, func.count())
+            .where(
+                UserSession.user_id.in_(user_ids),
+                UserSession.revoked_at.is_(None),
+                UserSession.expires_at > datetime.now(timezone.utc),
+            )
+            .group_by(UserSession.user_id)
+        )
+        return {user_id: count for user_id, count in rows.all()}
+
     async def force_close_all(self, user_id: UUID, mark: str, keep_jti: str | None = None) -> int:
         """Hisobning muddati tugamagan BARCHA sessiyalarini majburan yopilgan
         deb belgilaydi (`mark` — sababi: FORCED_MARK… yoki PASSWORD_CHANGED_MARK).

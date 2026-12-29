@@ -89,6 +89,12 @@ class UserResponse(BaseModel):
         return bool(value) if value is not None else False
 
 
+class EmployeeListItem(UserResponse):
+    #: Ochiq kirishlar soni (sayt va mobil ilova). None — so'ragan odam xodimni
+    #: hisobdan chiqara olmaydi, unga kim tizimga kirgani aytilmaydi.
+    active_sessions: int | None = None
+
+
 class UserPermissionsResponse(BaseModel):
     user_id: UUID
     permissions: list[dict]

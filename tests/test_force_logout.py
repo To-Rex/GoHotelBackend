@@ -21,7 +21,7 @@ from app.infrastructure.database.models.base import Base
 from app.infrastructure.database.models.user import User
 from app.infrastructure.database.models.user_session import UserSession
 from app.infrastructure.tenant.branch_scope import set_branch_scope
-from app.presentation.api.v1.users import logout_employee
+from app.presentation.api.v1.users import list_employees, logout_employee
 from app.presentation.middleware.auth import assert_session_open
 
 
@@ -201,3 +201,29 @@ def test_hotel_less_super_admin_kicks_within_the_employees_hotel():
             return result
 
     assert run(body) == {"sessions": 0}
+
+
+def test_list_tells_who_is_signed_in_only_to_those_who_may_kick():
+    async def signed_in(factory, permissions, user_type="EMPLOYEE") -> dict:
+        async with factory() as session:
+            rows = await list_employees(
+                status=None, skip=0, limit=100, hotel_id=None, session=session,
+                current_user={"id": MANAGER, "user_type": user_type, "hotel_id": HOTEL, "permissions": permissions},
+            )
+            return {row.username: row.active_sessions for row in rows}
+
+    async def body(factory):
+        before = await signed_in(factory, ["employee.update"])
+        await kick(factory)
+        return (
+            before,
+            await signed_in(factory, ["employee.update"]),
+            await signed_in(factory, [], "ADMIN"),
+            await signed_in(factory, ["employee.view"]),
+        )
+
+    before, after, admin, viewer = run(body)
+    # Yopilgan va muddati tugagan sessiyalar hisobga kirmaydi; boshqa mehmonxona ko'rinmaydi
+    assert before == {"manager": 0, "worker": 2, "colleague": 1}
+    assert after == {"manager": 0, "worker": 0, "colleague": 1} == admin
+    assert viewer == {"manager": None, "worker": None, "colleague": None}
